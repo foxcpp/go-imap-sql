@@ -15,12 +15,18 @@ import (
 	"gotest.tools/assert"
 )
 
-func setupTestBackendWithFSStore(t *testing.T) (*testBackendContainer, string) {
+func setupTestBackendWithFSStore(t *testing.T, opts ...func(container *testBackendContainer)) (*testBackendContainer, string) {
 	t.Helper()
 	store := &FSStore{Root: t.TempDir()}
-	b := setupTestBackend(t, func(c *testBackendContainer) {
-		c.Store = store
-	})
+
+	fullOpts := []func(*testBackendContainer){
+		func(c *testBackendContainer) {
+			c.Store = store
+		},
+	}
+	fullOpts = append(fullOpts, opts...)
+
+	b := setupTestBackend(t, fullOpts...)
 	return b, store.Root
 }
 
@@ -521,7 +527,9 @@ func TestDeliveryDuplicateRecipientNewMailbox(t *testing.T) {
 }
 
 func TestDeliveryCommitBusyCleansUp(t *testing.T) {
-	b, _ := setupTestBackendWithFSStore(t)
+	b, _ := setupTestBackendWithFSStore(t, func(c *testBackendContainer) {
+		c.Opts.BusyTimeout = 1 // make SQLITE_BUSY fast
+	})
 	u := b.user()
 
 	d := b.NewDelivery()

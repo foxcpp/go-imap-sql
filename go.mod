@@ -1,6 +1,6 @@
 module github.com/foxcpp/go-imap-sql
 
-go 1.26.0
+go 1.27.4
 
 require (
 	github.com/emersion/go-imap v1.2.2-0.20220928192137-6fac715be9cf
@@ -40,6 +40,7 @@ require (
 	github.com/ebitengine/purego v0.10.1 // indirect
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
+	github.com/foxcpp/go-imaptest v0.0.0-20261212191331-27691493059c // indirect
 	github.com/frankban/quicktest v1.5.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

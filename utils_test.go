@@ -45,7 +45,7 @@ func TestMain(m *testing.M) {
 }
 
 type testLogger struct {
-	t *testing.T
+	t testing.TB
 }
 
 func (t testLogger) Printf(format string, v ...any) {
@@ -61,6 +61,7 @@ func (t testLogger) Debugf(format string, v ...any) {
 }
 
 func (t testLogger) Debugln(v ...any) {
+	t.t.Helper()
 	t.t.Log(v...)
 }
 
@@ -153,7 +154,7 @@ func (t *testStore) Keys() []string {
 type testBackendContainer struct {
 	*Backend
 
-	T *testing.T
+	T testing.TB
 
 	Opts *Opts
 
@@ -214,7 +215,7 @@ func wipeTestDB(t *testing.T, be *Backend) {
 	}
 }
 
-func setupTestBackend(t *testing.T, opts ...func(*testBackendContainer)) *testBackendContainer {
+func setupTestBackend(t testing.TB, opts ...func(*testBackendContainer)) *testBackendContainer {
 	t.Helper()
 
 	c := testBackendContainer{
@@ -246,8 +247,8 @@ func setupTestBackend(t *testing.T, opts ...func(*testBackendContainer)) *testBa
 		}
 	}
 	if c.DSN == "" {
-		if TestDSN != "" {
-			c.DSN = TestDSN
+		if TestDSN == "" {
+			c.DSN = filepath.Join(t.TempDir(), "imapsql.db")
 		} else {
 			c.DSN = TestDSN
 		}

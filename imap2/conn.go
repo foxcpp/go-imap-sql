@@ -23,30 +23,28 @@ func (q *updateQueue) SendUpdate(upd backend.Update) error {
 	return nil
 }
 
-// drain writes queued updates to w. Expunge updates are retained in the queue
-// when allowExpunge is false, because v2 forbids EXPUNGE responses in that
-// context (FETCH, STORE, SEARCH) and they must survive until a context that
-// permits them.
+// drain writes queued updates to w. When allowExpunge is false it stops at the
+// first ExpungeUpdate: that update and everything queued after it are retained
+// and nothing from that point reaches w.
 //
-// Retention is safe only because no EXISTS sharing a queue with a withheld
-// EXPUNGE can describe a mailbox the client does not already hold. Violating
-// that makes the client remove the wrong message: EXISTS is a count, so an
-// EXISTS taken after the expunge applied, followed by the withheld EXPUNGE,
-// makes every later sequence number off by the number of withheld expunges.
-// Three facts make the gated case safe:
-//   - Poll must pass one allowExpunge to both the mailbox Sync and this drain,
-//     so a drain that withholds expunges always follows a Sync that withheld
-//     them too;
-//   - go-imap-mess applies pending expunges to its uidMap only on its expunge
-//     branch, so while expunges are withheld the EXISTS count still includes
-//     them and matches what the client holds; when nothing was added it emits
-//     no status at all;
-//   - v2 clears allowExpunge only for the exact command names FETCH, STORE and
-//     SEARCH; every UID variant polls with it set, so no gated command both
-//     expunges and reports.
+// Truncation, not filtering, is what makes the expunge gate sound. v2 forbids
+// EXPUNGE responses in FETCH, STORE and SEARCH, so a withheld expunge must
+// survive until an ungated poll; but once go-imap-mess has produced an
+// ExpungeUpdate it has already removed the message from its uidMap, so any
+// later update in the queue (in particular an EXISTS count) describes a mailbox
+// the client cannot derive from what it holds. Writing such an update and then
+// the withheld EXPUNGE makes the client remove the wrong message: EXISTS is a
+// count, so every sequence number past the withheld expunge ends up off by the
+// number of withheld expunges. Retention therefore has to be a suffix, which
+// holds regardless of how go-imap-mess or v2 order updates and of whether v2
+// skips a poll entirely (it does when a handler errors, while an expunge queued
+// by that handler stays queued).
+//
+// Updates queued ahead of the first expunge are unaffected; with allowExpunge
+// set the whole queue is written in order.
 //
 // drain is not retryable: a write error abandons the detached slice and any
-// retained expunges, so callers must treat the error as fatal for the
+// retained updates, so callers must treat the error as fatal for the
 // connection.
 //
 // drain must not be called concurrently.
@@ -56,14 +54,16 @@ func (q *updateQueue) drain(w *imapserver.UpdateWriter, allowExpunge bool) error
 	q.upds = nil
 	q.lock.Unlock()
 
-	var retained []backend.Update
-	for _, upd := range upds {
+	write, retained := upds, []backend.Update(nil)
+	if !allowExpunge {
+		if i := firstExpunge(upds); i >= 0 {
+			write, retained = upds[:i], upds[i:]
+		}
+	}
+
+	for _, upd := range write {
 		switch u := upd.(type) {
 		case *backend.ExpungeUpdate:
-			if !allowExpunge {
-				retained = append(retained, upd)
-				continue
-			}
 			if err := w.WriteExpunge(u.SeqNum); err != nil {
 				return err
 			}
@@ -98,7 +98,13 @@ func (q *updateQueue) drain(w *imapserver.UpdateWriter, allowExpunge bool) error
 				return err
 			}
 		default:
-			// not produced by go-imap-mess today
+			// Dropping is deliberate, not an omission about what go-imap-mess
+			// emits today. The remaining v1 update types are StatusUpdate and
+			// MailboxInfoUpdate; neither is ever pushed through backend.Conn
+			// (StatusUpdate is client-side; mailbox info comes from LIST/LSUB),
+			// and v2 has no writer for them here. If one ever appears, failing
+			// the drain would stick the queue behind the unhandled entry (drain
+			// is not retryable) and block the expunges it holds.
 		}
 	}
 
@@ -106,6 +112,16 @@ func (q *updateQueue) drain(w *imapserver.UpdateWriter, allowExpunge bool) error
 		q.reinsert(retained)
 	}
 	return nil
+}
+
+// firstExpunge returns the index of the first ExpungeUpdate in upds, or -1.
+func firstExpunge(upds []backend.Update) int {
+	for i, upd := range upds {
+		if _, ok := upd.(*backend.ExpungeUpdate); ok {
+			return i
+		}
+	}
+	return -1
 }
 
 // reinsert puts retained updates back at the head of the queue. Prepending

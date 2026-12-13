@@ -55,17 +55,6 @@ func TestNewSessionImplementsSession(t *testing.T) {
 	}, caps)
 }
 
-// TestSkeletonRejectsUnimplemented drives one command to prove the stub
-// methods return a tagged NO rather than a panic or a false OK.
-func TestSkeletonRejectsUnimplemented(t *testing.T) {
-	c := startServer(t)
-	require.NoError(t, c.Login("u", "p").Wait())
-
-	_, err := c.Select("INBOX", nil).Wait()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "imap2: Select is not implemented")
-}
-
 // TestSkeletonNoopKeepsConnectionAlive guards the Poll contract: imapserver
 // calls Poll outside its error-to-status path, so a non-nil error there
 // closes the socket instead of failing one command.

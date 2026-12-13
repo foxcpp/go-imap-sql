@@ -227,3 +227,61 @@ func TestRenameUnrelatedMailboxKeepsSelection(t *testing.T) {
 	require.NoError(t, s.Rename("Other", "Renamed", nil))
 	assert.True(t, s.isSelected("INBOX"))
 }
+
+func TestRenameKeepsReadOnlyAndQueue(t *testing.T) {
+	s := newInternalSession(t)
+	require.NoError(t, s.Create("Old", nil))
+	_, err := s.Select("Old", &v2.SelectOptions{ReadOnly: true})
+	require.NoError(t, err)
+	require.NoError(t, s.queue.SendUpdate(&backend.ExpungeUpdate{SeqNum: 1}))
+
+	require.NoError(t, s.Rename("Old", "New", nil))
+	assert.True(t, s.isSelected("New"))
+	// A rename must not change the access mode nor discard queued updates.
+	assert.Error(t, s.checkWritable(), "the selection must still be read-only")
+	assert.False(t, s.queue.empty(), "a rename must not discard the update queue")
+}
+
+// TestRenameAncestorRetargetsChild pins that an ancestor rename moves the
+// selection. The selected name has to exist before the rename, so the mailboxes
+// are created as "Foo.Bar": Create makes the "Foo" parent along the way, and
+// core then rewrites the child row by prefix.
+func TestRenameAncestorRetargetsChild(t *testing.T) {
+	s := newInternalSession(t)
+	require.NoError(t, s.Create("Foo.Bar", nil))
+	_, err := s.Select("Foo.Bar", nil)
+	require.NoError(t, err)
+
+	// Renaming an ancestor renames the selected child too: core rewrites the
+	// child rows by prefix, so the adapter's record must follow.
+	require.NoError(t, s.Rename("Foo", "Baz", nil))
+	assert.True(t, s.isSelected("Baz.Bar"), "the selection must follow an ancestor rename")
+}
+
+// TestRenameFailureKeepsSelection pins the ordering inside Rename: the recorded
+// name may only move once core has committed the rename, or a rejected RENAME
+// would leave the selection pointing at a mailbox that does not exist.
+func TestRenameFailureKeepsSelection(t *testing.T) {
+	s := newInternalSession(t)
+	require.NoError(t, s.Create("Old", nil))
+	require.NoError(t, s.Create("Taken", nil))
+	_, err := s.Select("Old", nil)
+	require.NoError(t, err)
+
+	require.Error(t, s.Rename("Old", "Taken", nil))
+	assert.True(t, s.isSelected("Old"), "a failed rename must not retarget the selection")
+}
+
+// TestNamespaceAbsentClassesStayNil pins the wire shape of an absent namespace
+// class. The v2 client decodes both "NIL" and "()" into a nil slice, so only the
+// conversion can be asserted directly: RFC 2342 §5 requires NIL, and an empty
+// slice would serialise as "()".
+func TestNamespaceAbsentClassesStayNil(t *testing.T) {
+	s := newInternalSession(t)
+
+	ns, err := s.Namespace()
+	require.NoError(t, err)
+	assert.Nil(t, ns.Other, "an absent namespace class must be NIL, not an empty list")
+	assert.Nil(t, ns.Shared)
+	assert.Nil(t, toV2Namespaces(nil))
+}

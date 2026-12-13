@@ -20,6 +20,20 @@ var (
 	_ imapserver.SessionAppendLimit = (*session)(nil)
 )
 
+// specialUseCreator is the CREATE-SPECIAL-USE extension go-imap-sql adds on top
+// of the v1 backend.User interface.
+type specialUseCreator interface {
+	CreateMailboxSpecial(name, specialUseAttr string) error
+}
+
+// namespaceProvider is the NAMESPACE extension, likewise outside backend.User.
+type namespaceProvider interface {
+	Namespaces() ([]namespace.Namespace, []namespace.Namespace, []namespace.Namespace, error)
+}
+
+// pathSep is pathDelim in string form, for prefix arithmetic on mailbox names.
+const pathSep = string(pathDelim)
+
 type session struct {
 	bkd *imapsql.Backend
 
@@ -76,21 +90,28 @@ func (s *session) isSelected(name string) bool {
 }
 
 // noteRenamed retargets the recorded selection name after a successful RENAME.
-// The handle stays valid: go-imap-sql keys the mailbox row by name but the open
-// handle holds the numeric id, and v2 leaves the connection Selected across
-// RENAME. INBOX is compared case-insensitively, as everywhere else in IMAP.
+// The handle and uidMap stay valid: go-imap-sql keys mailbox rows by name, but
+// the open handle holds the numeric id, and v2 leaves the connection Selected
+// across RENAME.
+//
+// The match covers the selected mailbox itself and any descendant, because core
+// renames children by rewriting name prefixes. Comparison is exact: core does
+// not normalise the case of the rows it renames, so a case-insensitive match
+// could retarget the selection to a name that does not exist. A rename that
+// does not touch the selection is a no-op.
 func (s *session) noteRenamed(oldName, newName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mbox == nil {
 		return
 	}
-	same := s.mboxName == oldName
-	if !same && strings.EqualFold(s.mboxName, "INBOX") && strings.EqualFold(oldName, "INBOX") {
-		same = true
-	}
-	if same {
+	oldName = strings.TrimSuffix(oldName, pathSep)
+	newName = strings.TrimSuffix(newName, pathSep)
+	switch {
+	case s.mboxName == oldName:
 		s.mboxName = newName
+	case strings.HasPrefix(s.mboxName, oldName+pathSep):
+		s.mboxName = newName + strings.TrimPrefix(s.mboxName, oldName)
 	}
 }
 
@@ -156,20 +177,23 @@ func (s *session) Select(name string, options *imap.SelectOptions) (*imap.Select
 	}, nil
 }
 
-// specialUseCreator is the CREATE-SPECIAL-USE extension go-imap-sql adds on
-// top of backend.User. The v1 interface has no special-use method, so the
-// adapter must type-assert for it.
-type specialUseCreator interface {
-	CreateMailboxSpecial(name, specialUseAttr string) error
-}
-
 // Create implements the CREATE command. A special-use attribute is applied
 // through CreateMailboxSpecial; go-imap-sql accepts only the five standard
 // attributes and reports ErrUnsupportedSpecialAttr for the rest, which
 // translateErr maps to a NO without a response code.
+//
+// CreateMailboxSpecial carries a single attribute, so a CREATE naming more than
+// one is refused rather than creating a mailbox with only the first: RFC 6154 §3
+// requires a NO when the server cannot honour the whole request.
 func (s *session) Create(mailbox string, options *imap.CreateOptions) error {
 	if options == nil || len(options.SpecialUse) == 0 {
 		return translateErr(s.user.CreateMailbox(mailbox))
+	}
+	if len(options.SpecialUse) > 1 {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Text: "CREATE with multiple special-use attributes is not supported",
+		}
 	}
 	creator, ok := s.user.(specialUseCreator)
 	if !ok {
@@ -182,7 +206,15 @@ func (s *session) Create(mailbox string, options *imap.CreateOptions) error {
 	return translateErr(creator.CreateMailboxSpecial(mailbox, string(options.SpecialUse[0])))
 }
 
+// Delete implements the DELETE command. INBOX is refused up front: core rejects
+// it with a plain error, which translateErr would report as a server fault.
 func (s *session) Delete(mailbox string) error {
+	if strings.EqualFold(mailbox, "INBOX") {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Text: "INBOX cannot be deleted",
+		}
+	}
 	return translateErr(s.user.DeleteMailbox(mailbox))
 }
 
@@ -315,12 +347,15 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 
 func (s *session) Namespace() (*imap.NamespaceData, error) {
 	// backend.User is the v1 interface; Namespaces is an extension. A backend
-	// that does not implement it has no business advertising NAMESPACE.
-	nsUser, ok := s.user.(interface {
-		Namespaces() ([]namespace.Namespace, []namespace.Namespace, []namespace.Namespace, error)
-	})
+	// that does not implement it has no business advertising NAMESPACE, so this
+	// is a server fault, the same shape Create uses for CREATE-SPECIAL-USE.
+	nsUser, ok := s.user.(namespaceProvider)
 	if !ok {
-		return nil, newClientBug("NAMESPACE is not supported")
+		return nil, &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Code: imap.ResponseCodeServerBug,
+			Text: "NAMESPACE is not supported",
+		}
 	}
 
 	personal, other, shared, err := nsUser.Namespaces()

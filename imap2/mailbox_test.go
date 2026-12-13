@@ -42,6 +42,27 @@ func TestCreateDuplicateIsAlreadyExists(t *testing.T) {
 	require.Contains(t, err.Error(), "ALREADYEXISTS")
 }
 
+func TestCreateMultipleSpecialUseIsNo(t *testing.T) {
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	// go-imap-sql's CreateMailboxSpecial takes one attribute, so a multi-role
+	// CREATE cannot be honoured. RFC 6154 §3 requires refusing the whole
+	// command rather than creating a mailbox that is not what was asked for.
+	err := c.Create("Mixed", &v2.CreateOptions{
+		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrDrafts, v2.MailboxAttrSent},
+	}).Wait()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "NO")
+
+	u, err := bkd.GetOrCreateUser("u")
+	require.NoError(t, err)
+	infos, err := u.ListMailboxes(false)
+	require.NoError(t, err)
+	require.Len(t, infos, 1, "a rejected CREATE must not create a mailbox")
+	assert.Equal(t, "INBOX", infos[0].Name)
+}
+
 func TestCreateUnsupportedSpecialUseIsNo(t *testing.T) {
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
@@ -67,6 +88,10 @@ func TestNamespace(t *testing.T) {
 	assert.Equal(t, "", ns.Personal[0].Prefix)
 	// go-imap-sql's MailboxPathSep is ".", not "/".
 	assert.Equal(t, '.', ns.Personal[0].Delim)
+	// Unavailable namespace classes must be NIL, not an empty list. A nil
+	// slice keeps them NIL; an empty one would print "()".
+	assert.Nil(t, ns.Other)
+	assert.Nil(t, ns.Shared)
 }
 
 func TestDeleteMailbox(t *testing.T) {
@@ -81,9 +106,42 @@ func TestDeleteMailbox(t *testing.T) {
 	require.NoError(t, err)
 	infos, err := u.ListMailboxes(false)
 	require.NoError(t, err)
+	require.Len(t, infos, 1, "only INBOX must remain")
+	assert.Equal(t, "INBOX", infos[0].Name)
 	for _, info := range infos {
 		assert.NotEqual(t, "Box", info.Name, "Box survived DELETE")
 	}
+}
+
+func TestRenameMovesMailbox(t *testing.T) {
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("Old", nil).Wait())
+	require.NoError(t, c.Rename("Old", "New", nil).Wait())
+
+	u, err := bkd.GetOrCreateUser("u")
+	require.NoError(t, err)
+	infos, err := u.ListMailboxes(false)
+	require.NoError(t, err)
+
+	var names []string
+	for _, info := range infos {
+		names = append(names, info.Name)
+	}
+	assert.Contains(t, names, "New", "RENAME did not create the new name")
+	assert.NotContains(t, names, "Old", "RENAME did not remove the old name")
+}
+
+func TestDeleteInboxIsRefused(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	// Core rejects this with a plain error, which would map to SERVERBUG;
+	// the adapter refuses it up front instead.
+	err := c.Delete("INBOX").Wait()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "NO")
+	require.NotContains(t, err.Error(), "SERVERBUG")
 }
 
 func TestDeleteMissingMailboxIsNonExistent(t *testing.T) {

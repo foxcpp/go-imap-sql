@@ -95,18 +95,21 @@ func (s *session) isSelected(name string) bool {
 // across RENAME.
 //
 // The match covers the selected mailbox itself and any descendant, because core
-// renames children by rewriting name prefixes. Comparison is exact: core does
-// not normalise the case of the rows it renames, so a case-insensitive match
-// could retarget the selection to a name that does not exist. A rename that
-// does not touch the selection is a no-op.
+// renames children too. It is a literal prefix test, which deliberately does
+// not reproduce core's matching rule: core rewrites children with an unescaped
+// `LIKE name || '.' || '%'`, and on SQLite LIKE is ASCII-case-insensitive with
+// `_`/`%` as wildcards (PostgreSQL uses `=` semantics instead). A case-
+// insensitive or wildcard-aware match here would retarget the selection to a
+// name core may not have created, so those edge cases stay stale rather than
+// guessed. Trailing delimiters are significant: core does not strip them, and
+// `CREATE "Foo."` is legal, so no trimming happens either. A rename that does
+// not touch the selection is a no-op.
 func (s *session) noteRenamed(oldName, newName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mbox == nil {
 		return
 	}
-	oldName = strings.TrimSuffix(oldName, pathSep)
-	newName = strings.TrimSuffix(newName, pathSep)
 	switch {
 	case s.mboxName == oldName:
 		s.mboxName = newName
@@ -207,9 +210,11 @@ func (s *session) Create(mailbox string, options *imap.CreateOptions) error {
 }
 
 // Delete implements the DELETE command. INBOX is refused up front: core rejects
-// it with a plain error, which translateErr would report as a server fault.
+// it with a plain error, which translateErr would report as a server fault. The
+// comparison mirrors core's rule in user.go; strings.EqualFold diverges on
+// U+0130 "İ", which lowercases to "i" and would otherwise reach core.
 func (s *session) Delete(mailbox string) error {
-	if strings.EqualFold(mailbox, "INBOX") {
+	if strings.ToLower(mailbox) == "inbox" {
 		return &imap.Error{
 			Type: imap.StatusResponseTypeNo,
 			Text: "INBOX cannot be deleted",

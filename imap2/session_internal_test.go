@@ -258,6 +258,50 @@ func TestRenameAncestorRetargetsChild(t *testing.T) {
 	assert.True(t, s.isSelected("Baz.Bar"), "the selection must follow an ancestor rename")
 }
 
+// TestRenameTrailingDelimiterSiblingKeepsSelection pins that a RENAME only
+// retargets the selection when core actually renamed the selected row. Core
+// renames by exact name and "Foo." is a legal sibling of "Foo", so stripping a
+// trailing delimiter from the source name would turn an unrelated rename into a
+// retarget.
+func TestRenameTrailingDelimiterSiblingKeepsSelection(t *testing.T) {
+	s := newInternalSession(t)
+	// Create("Foo.") also creates the "Foo" parent row.
+	require.NoError(t, s.Create("Foo.", nil))
+	_, err := s.Select("Foo", nil)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Rename("Foo.", "Baz", nil))
+
+	u, err := s.bkd.GetOrCreateUser("u")
+	require.NoError(t, err)
+	infos, err := u.ListMailboxes(false)
+	require.NoError(t, err)
+	names := make([]string, 0, len(infos))
+	for _, info := range infos {
+		names = append(names, info.Name)
+	}
+	assert.Contains(t, names, "Foo", "the selected row must survive the sibling rename")
+	assert.Contains(t, names, "Baz")
+	assert.NotContains(t, names, "Foo.")
+
+	assert.True(t, s.isSelected("Foo"), "the rename touched only Foo., so the selection stays on Foo")
+}
+
+// TestRenameToTrailingDelimiterKeepsDelimiter pins that the recorded name is the
+// row core created. Renaming "Foo" to "Baz." makes core create a "Baz" parent
+// alongside the renamed "Baz." row, so a stripped recording would point the
+// selection at the parent instead of the mailbox it is open on.
+func TestRenameToTrailingDelimiterKeepsDelimiter(t *testing.T) {
+	s := newInternalSession(t)
+	require.NoError(t, s.Create("Foo", nil))
+	_, err := s.Select("Foo", nil)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Rename("Foo", "Baz.", nil))
+	assert.True(t, s.isSelected("Baz."), "the selection must follow the renamed row")
+	assert.False(t, s.isSelected("Baz"), "Baz is the parent core created for Baz., not the renamed row")
+}
+
 // TestRenameFailureKeepsSelection pins the ordering inside Rename: the recorded
 // name may only move once core has committed the rename, or a rejected RENAME
 // would leave the selection pointing at a mailbox that does not exist.

@@ -88,8 +88,10 @@ func TestNamespace(t *testing.T) {
 	assert.Equal(t, "", ns.Personal[0].Prefix)
 	// go-imap-sql's MailboxPathSep is ".", not "/".
 	assert.Equal(t, '.', ns.Personal[0].Delim)
-	// Unavailable namespace classes must be NIL, not an empty list. A nil
-	// slice keeps them NIL; an empty one would print "()".
+	// Unavailable namespace classes must be NIL, not an empty list. The v2
+	// client cannot tell those apart (both decode to nil), so this only
+	// documents intent; TestNamespaceAbsentClassesStayNil in
+	// session_internal_test.go is what actually pins the conversion.
 	assert.Nil(t, ns.Other)
 	assert.Nil(t, ns.Shared)
 }
@@ -139,6 +141,20 @@ func TestDeleteInboxIsRefused(t *testing.T) {
 	// Core rejects this with a plain error, which would map to SERVERBUG;
 	// the adapter refuses it up front instead.
 	err := c.Delete("INBOX").Wait()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "NO")
+	require.NotContains(t, err.Error(), "SERVERBUG")
+}
+
+// TestDeleteInboxCaseFoldMatchesCore pins that the adapter folds the name the
+// same way core does. U+0130 "İNBOX" lowercases to "inbox" but is not EqualFold
+// to "INBOX"; with the wrong comparison the request reaches core, which rejects
+// it with a plain error that surfaces as NO [SERVERBUG].
+func TestDeleteInboxCaseFoldMatchesCore(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	err := c.Delete("\u0130NBOX").Wait()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "NO")
 	require.NotContains(t, err.Error(), "SERVERBUG")

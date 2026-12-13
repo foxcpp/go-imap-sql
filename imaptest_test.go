@@ -26,7 +26,6 @@ func provideImaptestServer(t testing.TB) imaptest.TestServer {
 	user := bkd.user()
 
 	srv := server.New(bkd)
-	defer srv.Close()
 
 	srv.AllowInsecureAuth = true
 	srv.Enable(sortthread.NewSortExtension())

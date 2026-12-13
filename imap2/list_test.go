@@ -1,0 +1,141 @@
+package imap2_test
+
+import (
+	"testing"
+
+	v2 "github.com/emersion/go-imap/v2"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestListPatternFiltering(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("A", nil).Wait())
+	require.NoError(t, c.Create("A.B", nil).Wait())
+	require.NoError(t, c.Create("C", nil).Wait())
+
+	// '%' stops at the hierarchy delimiter, '*' does not. Delimiter is '.'.
+	data, err := c.List("", "A%", nil).Collect()
+	require.NoError(t, err)
+
+	var names []string
+	for _, d := range data {
+		names = append(names, d.Mailbox)
+	}
+	assert.ElementsMatch(t, []string{"A"}, names)
+
+	data, err = c.List("", "A*", nil).Collect()
+	require.NoError(t, err)
+
+	names = nil
+	for _, d := range data {
+		names = append(names, d.Mailbox)
+	}
+	assert.ElementsMatch(t, []string{"A", "A.B"}, names)
+}
+
+func TestListRootDelimiter(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	// LIST "" "" must yield exactly one \Noselect entry with the empty
+	// mailbox name; imaptest binds $sep/$root from it.
+	data, err := c.List("", "", nil).Collect()
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+	assert.Equal(t, "", data[0].Mailbox)
+	assert.Equal(t, '.', data[0].Delim)
+	assert.Contains(t, data[0].Attrs, v2.MailboxAttrNoSelect)
+}
+
+func TestListSpecialUseFiltering(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("PlainBox", nil).Wait())
+	require.NoError(t, c.Create("Sent", &v2.CreateOptions{
+		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrSent},
+	}).Wait())
+
+	data, err := c.List("", "*", &v2.ListOptions{SelectSpecialUse: true}).Collect()
+	require.NoError(t, err)
+
+	var names []string
+	for _, d := range data {
+		assert.Contains(t, d.Attrs, v2.MailboxAttrSent, "mailbox %q", d.Mailbox)
+		names = append(names, d.Mailbox)
+	}
+	assert.ElementsMatch(t, []string{"Sent"}, names)
+}
+
+func TestListSubscribedAttributeOnlyOnRequest(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("Box", nil).Wait())
+	require.NoError(t, c.Subscribe("Box").Wait())
+
+	// Plain LIST: no \Subscribed attribute, and no CHILDINFO extended item
+	// (WriteList would append CHILDINFO whenever ChildInfo is non-nil, which
+	// imaptest rejects as an extra argument).
+	data, err := c.List("", "Box", nil).Collect()
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+	assert.NotContains(t, data[0].Attrs, v2.MailboxAttrSubscribed)
+	assert.Nil(t, data[0].ChildInfo)
+
+	// RETURN (SUBSCRIBED) must surface it.
+	data, err = c.List("", "Box", &v2.ListOptions{ReturnSubscribed: true}).Collect()
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+	assert.Contains(t, data[0].Attrs, v2.MailboxAttrSubscribed)
+}
+
+func TestListSubscribedOnly(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("Box", nil).Wait())
+
+	// go-imap-sql's createMbox omits the sub column, so the schema default
+	// (sub INTEGER DEFAULT 1) makes every created mailbox subscribed. Unsubscribe
+	// first to get a mailbox that is genuinely not subscribed.
+	require.NoError(t, c.Unsubscribe("Box").Wait())
+
+	// LIST (SUBSCRIBED) is a LIST-EXTENDED select option, which this adapter
+	// does not advertise. The v2 server parses it regardless, and LSUB routes
+	// to the same List method with SelectSubscribed + SelectRecursiveMatch, so
+	// this exercises the subscribed-only path that LSUB depends on. The
+	// pattern is "Box" rather than "*" because INBOX is always subscribed and
+	// would show up in a wildcard listing.
+	data, err := c.List("", "Box", &v2.ListOptions{SelectSubscribed: true}).Collect()
+	require.NoError(t, err)
+	assert.Empty(t, data)
+
+	require.NoError(t, c.Subscribe("Box").Wait())
+	data, err = c.List("", "Box", &v2.ListOptions{SelectSubscribed: true}).Collect()
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+	assert.Equal(t, "Box", data[0].Mailbox)
+}
+
+func TestStatusRequestedItemsOnly(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	data, err := c.Status("INBOX", &v2.StatusOptions{NumMessages: true}).Wait()
+	require.NoError(t, err)
+	require.NotNil(t, data.NumMessages)
+	assert.Equal(t, uint32(0), *data.NumMessages)
+	// UIDNext is a non-pointer imap.UID, so it is always populated; only the
+	// pointer fields reveal what the client actually asked for.
+	assert.Nil(t, data.NumUnseen)
+	assert.Nil(t, data.Size)
+}
+
+func TestStatusMissingMailbox(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	_, err := c.Status("Nope", &v2.StatusOptions{NumMessages: true}).Wait()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "NONEXISTENT")
+}

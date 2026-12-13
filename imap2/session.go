@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	v1 "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/backend"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
@@ -243,12 +244,180 @@ func (s *session) Unsubscribe(mailbox string) error {
 	return translateErr(s.user.SetSubscribed(mailbox, false))
 }
 
+// List implements LIST and LSUB. go-imap-sql's ListMailboxes already reports
+// every mailbox, so the work here is matching patterns, filtering the
+// SPECIAL-USE select option and translating attributes.
+//
+// ChildInfo is deliberately never set: imapserver appends CHILDINFO extended
+// data to every reply whenever it is non-nil, and writeLSub reads
+// ChildInfo.Subscribed as RFC 5258 §3.5 RECURSIVEMATCH intent and synthesises
+// \Noselect parents. Both diverge from what v1 emits, so LSUB forwards
+// \HasChildren/\HasNoChildren only.
 func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, options *imap.ListOptions) error {
-	return errUnimpl("List")
+	if options == nil {
+		options = &imap.ListOptions{}
+	}
+
+	// An empty pattern is the hierarchy-root query. v2's readListCmd drops
+	// empty patterns, so `LIST "" ""` arrives as an empty slice; imaptest
+	// binds $sep/$root from this single reply.
+	if len(patterns) == 0 {
+		return w.WriteList(&imap.ListData{
+			Attrs: []imap.MailboxAttr{imap.MailboxAttrNoSelect},
+			Delim: pathDelim,
+		})
+	}
+
+	infos, err := s.user.ListMailboxes(options.SelectSubscribed)
+	if err != nil {
+		return translateErr(err)
+	}
+
+	// Core never reports subscription state on a mailbox, so RETURN
+	// (SUBSCRIBED) needs a second query. Build the name set once, before the
+	// loop, rather than asking per mailbox.
+	var subscribed map[string]bool
+	if options.ReturnSubscribed && !options.SelectSubscribed {
+		names, err := s.user.ListMailboxes(true)
+		if err != nil {
+			return translateErr(err)
+		}
+		subscribed = make(map[string]bool, len(names))
+		for _, info := range names {
+			subscribed[info.Name] = true
+		}
+	}
+
+	for _, info := range infos {
+		// ListMailboxes returns every mailbox with its role attribute baked
+		// in, so the select option needs explicit filtering or the advertised
+		// SPECIAL-USE capability would be a lie.
+		if options.SelectSpecialUse && !hasSpecialUse(info.Attributes) {
+			continue
+		}
+		if !matchesAny(info.Name, ref, patterns) {
+			continue
+		}
+
+		attrs := toV2ListAttrs(info.Attributes)
+		// A LIST (SUBSCRIBED) result is subscribed by construction; on a plain
+		// LIST only RETURN (SUBSCRIBED) asks for the attribute, and the map is
+		// nil otherwise.
+		if options.SelectSubscribed || subscribed[info.Name] {
+			attrs = append(attrs, imap.MailboxAttrSubscribed)
+		}
+
+		data := &imap.ListData{
+			Attrs:   attrs,
+			Delim:   pathDelim,
+			Mailbox: info.Name,
+		}
+		if options.ReturnStatus != nil {
+			st, err := s.user.Status(info.Name, statusItems(options.ReturnStatus))
+			if err != nil {
+				return translateErr(err)
+			}
+			data.Status = toV2Status(info.Name, st, options.ReturnStatus)
+		}
+
+		if err := w.WriteList(data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
+// matchesAny reports whether name matches at least one pattern, honouring the
+// '.' hierarchy delimiter: '%' stops at it, '*' crosses it.
+func matchesAny(name, ref string, patterns []string) bool {
+	for _, pattern := range patterns {
+		if imapserver.MatchList(name, pathDelim, ref, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSpecialUse reports whether the v1 attribute list carries an RFC 6154 (or
+// RFC 8457) role attribute. go-imap-sql stores one role per mailbox.
+func hasSpecialUse(attrs []string) bool {
+	for _, attr := range attrs {
+		switch imap.MailboxAttr(attr) {
+		case imap.MailboxAttrAll, imap.MailboxAttrArchive, imap.MailboxAttrDrafts,
+			imap.MailboxAttrFlagged, imap.MailboxAttrJunk, imap.MailboxAttrSent,
+			imap.MailboxAttrTrash, imap.MailboxAttrImportant:
+			return true
+		}
+	}
+	return false
+}
+
+// statusItems converts v2 STATUS options into the v1 items to query.
+//
+// UIDNEXT and UIDVALIDITY are always requested: imap.StatusData carries them as
+// non-pointer fields, so a zero there would report a nonexistent value rather
+// than "not asked for". The remaining items are requested only when asked, as
+// in v1, so the backend does not run queries whose results are then dropped.
+func statusItems(options *imap.StatusOptions) []v1.StatusItem {
+	items := []v1.StatusItem{v1.StatusUidNext, v1.StatusUidValidity}
+	if options.NumMessages {
+		items = append(items, v1.StatusMessages)
+	}
+	if options.NumRecent {
+		items = append(items, v1.StatusRecent)
+	}
+	if options.NumUnseen {
+		items = append(items, v1.StatusUnseen)
+	}
+	if options.AppendLimit {
+		items = append(items, v1.StatusAppendLimit)
+	}
+	return items
+}
+
+// toV2Status maps a v1 mailbox status onto v2.
+//
+// It reads the struct fields, not st.Items: imap.NewMailboxStatus seeds Items
+// with nil values, and only the fields ever hold real data. NumDeleted, Size,
+// DeletedStorage and HighestModSeq have no backing query and stay zero.
+//
+// A zero AppendLimit cannot be told apart from "no limit configured" through
+// this API, and the latter is what v1's Capabilities reports, so the v2 field
+// stays nil and the reply carries APPENDLIMIT NIL.
+func toV2Status(mailbox string, st *v1.MailboxStatus, options *imap.StatusOptions) *imap.StatusData {
+	data := &imap.StatusData{
+		Mailbox:     mailbox,
+		UIDNext:     imap.UID(st.UidNext),
+		UIDValidity: st.UidValidity,
+	}
+	if options.NumMessages {
+		data.NumMessages = &st.Messages
+	}
+	if options.NumRecent {
+		data.NumRecent = &st.Recent
+	}
+	if options.NumUnseen {
+		data.NumUnseen = &st.Unseen
+	}
+	if options.AppendLimit && st.AppendLimit != 0 {
+		limit := st.AppendLimit
+		data.AppendLimit = &limit
+	}
+	return data
+}
+
+// Status implements STATUS. The reply is built from the v1 struct fields and
+// the requested items, never from st.Items, whose values are nil placeholders.
 func (s *session) Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
-	return nil, errUnimpl("Status")
+	if options == nil {
+		options = &imap.StatusOptions{}
+	}
+
+	st, err := s.user.Status(mailbox, statusItems(options))
+	if err != nil {
+		return nil, translateErr(err)
+	}
+	return toV2Status(mailbox, st, options), nil
 }
 
 func (s *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {

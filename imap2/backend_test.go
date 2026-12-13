@@ -39,6 +39,20 @@ func TestNewSessionImplementsSession(t *testing.T) {
 	require.True(t, caps.Has(v2.CapMove))
 	require.True(t, caps.Has(v2.CapNamespace))
 	require.False(t, caps.Has(v2.CapUIDPlus))
+
+	// Exact set, so an accidentally added or dropped capability is caught:
+	// the wire also carries SASL-IR, LITERAL-, UNSELECT, ENABLE, IDLE,
+	// UTF8=ACCEPT, LITERAL+ and APPENDLIMIT=<n>, which imapserver derives
+	// from the interfaces or adds unconditionally.
+	require.Equal(t, v2.CapSet{
+		v2.CapIMAP4rev1:        {},
+		v2.CapMove:             {},
+		v2.CapNamespace:        {},
+		v2.CapChildren:         {},
+		v2.CapSpecialUse:       {},
+		v2.CapCreateSpecialUse: {},
+		v2.CapLiteralPlus:      {},
+	}, caps)
 }
 
 // TestSkeletonRejectsUnimplemented drives one command to prove the stub
@@ -50,4 +64,13 @@ func TestSkeletonRejectsUnimplemented(t *testing.T) {
 	_, err := c.Select("INBOX", nil).Wait()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "imap2: Select is not implemented")
+}
+
+// TestSkeletonNoopKeepsConnectionAlive guards the Poll contract: imapserver
+// calls Poll outside its error-to-status path, so a non-nil error there
+// closes the socket instead of failing one command.
+func TestSkeletonNoopKeepsConnectionAlive(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Noop().Wait())
 }

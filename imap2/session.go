@@ -76,12 +76,18 @@ func (s *session) Append(mailbox string, r imap.LiteralReader, options *imap.App
 	return nil, errUnimpl("Append")
 }
 
+// Poll and Idle are intentionally no-ops until Task 5. imapserver calls Poll
+// after every successful command, outside its error-to-status path
+// (imapserver/conn.go readCommand), so returning errUnimpl here would tear
+// down the connection instead of failing one command.
 func (s *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
-	return errUnimpl("Poll")
+	// TODO(Task 5): drain s.queue into w.
+	return nil
 }
 
 func (s *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
-	return errUnimpl("Idle")
+	// TODO(Task 5): block on stop, draining s.queue into w.
+	return nil
 }
 
 func (s *session) Unselect() error { return errUnimpl("Unselect") }

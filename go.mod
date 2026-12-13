@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/emersion/go-imap v1.2.2-0.20220928192137-6fac715be9cf
 	github.com/emersion/go-imap-sortthread v1.2.0
-	github.com/emersion/go-imap/v2 v2.0.0-beta.7
+	github.com/emersion/go-imap/v2 v2.0.0-20261203043144-3bd0fc5db437
 	github.com/emersion/go-message v0.18.2
 	github.com/foxcpp/go-imap-backend-tests v0.0.0-20220105184719-e80aa29a5e16
 	github.com/foxcpp/go-imap-mess v0.0.0-20261103192234-6bb314614a44
@@ -85,4 +85,4 @@ require (
 
 replace github.com/emersion/go-imap => github.com/foxcpp/go-imap v1.0.0-beta.1.0.20220623182312-df940c324887
 
-replace github.com/emersion/go-imap/v2 => /home/foxcpp/Projects/maddy-workspace/go-imap-v2
+replace github.com/emersion/go-imap/v2 => github.com/foxcpp/go-imap/v2 v2.0.0-20261203043144-3bd0fc5db437

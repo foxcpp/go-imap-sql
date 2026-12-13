@@ -43,7 +43,9 @@ func translateErr(err error) error {
 		return err
 	}
 
-	var serr *imapsql.SerializationError
+	// go-imap-sql returns SerializationError by value, not *SerializationError,
+	// so errors.As must target the value type.
+	var serr imapsql.SerializationError
 	if errors.As(err, &serr) {
 		return &imap.Error{
 			Type: imap.StatusResponseTypeNo,

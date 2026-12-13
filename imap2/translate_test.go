@@ -21,9 +21,9 @@ func TestToV2BodyStructureNested(t *testing.T) {
 			MIMEType: "text", MIMESubType: "plain", Encoding: "7bit", Size: 12,
 			Id: "<id@x>", Description: "desc",
 			Lines: 1, Extended: true,
-			Disposition: "inline", Language: []string{"en"}, Location: []string{"x"},
+			Disposition: "inline", Language: []string{"en"}, Location: []string{"x", "y"},
 		}},
-		Extended: true, Language: []string{"en"}, Location: []string{"m"},
+		Extended: true, Language: []string{"en"}, Location: []string{"m", "n"},
 	}
 	got := toV2BodyStructure(src)
 	mp, ok := got.(*v2.BodyStructureMultiPart)
@@ -33,7 +33,7 @@ func TestToV2BodyStructureNested(t *testing.T) {
 	if assert.NotNil(t, mp.Extended) {
 		assert.Equal(t, map[string]string{"boundary": "b0"}, mp.Extended.Params)
 		assert.Equal(t, []string{"en"}, mp.Extended.Language)
-		assert.Equal(t, "m", mp.Extended.Location)
+		assert.Equal(t, "mn", mp.Extended.Location)
 	}
 	sp, ok := mp.Children[0].(*v2.BodyStructureSinglePart)
 	require.True(t, ok, "got %T, want single part", mp.Children[0])
@@ -49,7 +49,7 @@ func TestToV2BodyStructureNested(t *testing.T) {
 	if assert.NotNil(t, sp.Extended) {
 		assert.Equal(t, "inline", sp.Extended.Disposition.Value)
 		assert.Equal(t, []string{"en"}, sp.Extended.Language)
-		assert.Equal(t, "x", sp.Extended.Location)
+		assert.Equal(t, "xy", sp.Extended.Location)
 	}
 }
 

@@ -72,8 +72,12 @@ func toV2BodyStructure(src *v1.BodyStructure) v2.BodyStructure {
 	}
 
 	// v2's writer dereferences MessageRFC822.BodyStructure and panics on a nil
-	// one, so an envelope-only v1 part gets an empty placeholder structure.
-	// go-imap-sql never produces one: v1 pairs the two fields.
+	// one. The substitution is defensive only and unreachable from
+	// go-imap-sql, which always sets both fields together
+	// (backendutil.FetchBodyStructure). It does not make the shape
+	// serialisable: an extended envelope-only part becomes a single part with
+	// Extended == nil, and v2's extended-field block then dereferences a nil
+	// Disposition.
 	if src.Envelope != nil || src.BodyStructure != nil {
 		sub := src.BodyStructure
 		if sub == nil {
@@ -193,21 +197,31 @@ type literal struct {
 func (l literal) Read(p []byte) (int, error) { return l.r.Read(p) }
 func (l literal) Len() int                   { return int(l.r.Size()) }
 
-// partial converts a v2 section partial to v1's two-element form. Size is
-// clamped first: v1's BodySectionName.ExtractPartial computes from+length
-// without an overflow guard and panics on a negative bound.
+// partial converts a v2 section partial to v1's two-element form. Both bounds
+// are clamped: v1's BodySectionName.ExtractPartial computes from+length
+// without an overflow guard and panics on a negative bound, and a bare int
+// narrowing turns an offset above MaxInt32 negative on 32-bit builds. Capping
+// the size at MaxInt32-off keeps from+length inside int32 on every
+// architecture.
 func partial(p *v2.SectionPartial) []int {
 	if p == nil {
 		return nil
+	}
+	off := p.Offset
+	if off < 0 {
+		off = 0
+	}
+	if off > math.MaxInt32 {
+		off = math.MaxInt32
 	}
 	size := p.Size
 	if size < 0 {
 		size = 0
 	}
-	if size > math.MaxInt32 {
-		size = math.MaxInt32
+	if maxSize := int64(math.MaxInt32) - off; size > maxSize {
+		size = maxSize
 	}
-	return []int{int(p.Offset), int(size)}
+	return []int{int(off), int(size)}
 }
 
 // lookupBody returns the literal stored for sect. The map is keyed by

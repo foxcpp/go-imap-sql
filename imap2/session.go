@@ -2,6 +2,7 @@ package imap2
 
 import (
 	"math"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-imap/backend"
@@ -23,11 +24,53 @@ type session struct {
 	conn *imapserver.Conn
 	user backend.User
 
+	// mu guards the selection below. Idle runs on a goroutine imapserver
+	// starts and does not join on every path (idle.go closes stop and returns
+	// on EOF / a bad DONE line without waiting), so it can outlive its command
+	// and overlap Unselect/Close on the connection goroutine. Never read the
+	// fields directly; use selected/setSelection/clearSelection/isSelected.
+	mu       sync.Mutex
 	mbox     backend.Mailbox
 	mboxName string
 	readOnly bool
 
 	queue *updateQueue
+}
+
+// selected returns the current selection. Safe to call from the Idle
+// goroutine, which outlives its command.
+func (s *session) selected() (backend.Mailbox, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mbox, s.readOnly
+}
+
+// setSelection installs a new selection and returns the previous one so the
+// caller can close it.
+func (s *session) setSelection(mbox backend.Mailbox, name string, readOnly bool) backend.Mailbox {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.mbox
+	s.mbox, s.mboxName, s.readOnly = mbox, name, readOnly
+	return old
+}
+
+// clearSelection drops the selection and returns it for closing. Doing the swap
+// under the lock is what makes an in-flight Idle safe: the idler holds the
+// handle it captured, and only the caller closes it.
+func (s *session) clearSelection() backend.Mailbox {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.mbox
+	s.mbox, s.mboxName, s.readOnly = nil, "", false
+	return old
+}
+
+// isSelected reports whether name is the currently selected mailbox.
+func (s *session) isSelected(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mbox != nil && s.mboxName == name
 }
 
 // Commands not yet implemented return errUnimpl, a tagged NO, so a half-built
@@ -37,15 +80,14 @@ type session struct {
 // optional interfaces, and every test helper passes Caps().
 
 // Close releases the selected mailbox. imapserver calls it once, when the
-// connection is torn down, so the per-selection state does not need resetting
-// beyond clearing the handle.
+// connection is torn down. Any goroutine still inside Idle holds its own
+// reference to the handle, so clearing the selection here does not affect it.
 func (s *session) Close() error {
-	if s.mbox != nil {
-		err := s.mbox.Close()
-		s.mbox = nil
-		return err
+	mbox := s.clearSelection()
+	if mbox == nil {
+		return nil
 	}
-	return nil
+	return mbox.Close()
 }
 
 // Login is implemented here because every later test needs an authenticated
@@ -63,7 +105,7 @@ func (s *session) Login(username, password string) error {
 // unselected a previously selected mailbox before calling this, but the
 // lifecycle is also reachable through a session that selected directly.
 func (s *session) Select(name string, options *imap.SelectOptions) (*imap.SelectData, error) {
-	if s.mbox != nil {
+	if mbox, _ := s.selected(); mbox != nil {
 		if err := s.Unselect(); err != nil {
 			return nil, err
 		}
@@ -78,9 +120,7 @@ func (s *session) Select(name string, options *imap.SelectOptions) (*imap.Select
 		return nil, translateErr(err)
 	}
 
-	s.mbox = mbox
-	s.mboxName = name
-	s.readOnly = readOnly
+	s.setSelection(mbox, name, readOnly)
 
 	return &imap.SelectData{
 		Flags:             toV2Flags(status.Flags),
@@ -130,11 +170,12 @@ func (s *session) Append(mailbox string, r imap.LiteralReader, options *imap.App
 // Sync(false) withholds expunges without clearing them, so a gated poll keeps
 // them for a later ungated one.
 func (s *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
-	if s.mbox == nil {
+	mbox, _ := s.selected()
+	if mbox == nil {
 		s.queue.discard()
 		return nil
 	}
-	if err := s.mbox.Poll(allowExpunge); err != nil {
+	if err := mbox.Poll(allowExpunge); err != nil {
 		return err
 	}
 	return s.queue.drain(w, allowExpunge)
@@ -144,15 +185,20 @@ func (s *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
 // goroutine of its own and writes to w only from there, so draining on a
 // ticker is safe.
 func (s *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
-	if s.mbox == nil {
+	// Read the selection once, under the accessor. imapserver starts this on a
+	// goroutine it does not always join before the connection goroutine runs
+	// SELECT or CLOSE, so the idler must own a captured handle and never look
+	// at the session's selection again.
+	mbox, _ := s.selected()
+	if mbox == nil {
 		return nil
 	}
 
 	// mbox.Idle syncs the handle on its own notifications and returns once stop
-	// closes. Waiting for it before the final drain means updates produced on
-	// the way out still reach the client.
+	// closes. Joining it before returning is what keeps the next SELECT/CLOSE
+	// and connection teardown from releasing the handle underneath it; the
+	// final drain then still delivers updates produced on the way out.
 	idled := make(chan struct{})
-	mbox := s.mbox
 	go func() {
 		defer close(idled)
 		mbox.Idle(stop)
@@ -174,18 +220,15 @@ func (s *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
 }
 
 func (s *session) Unselect() error {
-	if s.mbox == nil {
-		return nil
-	}
-	err := s.mbox.Close()
-	s.mbox = nil
-	s.mboxName = ""
-	s.readOnly = false
+	mbox := s.clearSelection()
 
 	// CLOSE expunges before unselecting; a queued expunge would otherwise be
 	// drained in Authenticated state, where it is meaningless.
 	s.queue.discard()
-	return err
+	if mbox == nil {
+		return nil
+	}
+	return mbox.Close()
 }
 
 func (s *session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {

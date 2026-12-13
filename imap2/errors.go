@@ -84,10 +84,11 @@ func translateErrCreate(err error) error {
 // and on a session with no selection at all. v2 leaves read-only enforcement
 // to the session (imapserver/select.go has a TODO for it).
 func (s *session) checkWritable() error {
-	if s.mbox == nil {
+	mbox, readOnly := s.selected()
+	if mbox == nil {
 		return &imap.Error{Type: imap.StatusResponseTypeBad, Code: imap.ResponseCodeClientBug, Text: "No mailbox selected"}
 	}
-	if s.readOnly {
+	if readOnly {
 		return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeNoPerm, Text: "Mailbox is read-only"}
 	}
 	return nil

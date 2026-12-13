@@ -57,9 +57,15 @@ func TestSelectMissingMailboxIsNonExistent(t *testing.T) {
 	require.Contains(t, err.Error(), "NONEXISTENT")
 }
 
-// TestExamineMarksSelectionReadOnly covers the SelectData.ReadOnly path, which
-// a SELECT cannot reach: it also pins that the flag is taken from the request,
-// since go-imap-sql never fills in MailboxStatus.ReadOnly.
+// TestExamineMarksSelectionReadOnly proves EXAMINE is routed with the read-only
+// flag and that the response is the EXAMINE one.
+//
+// It does not prove read-only *enforcement*: imapserver writes
+// "OK [READ-ONLY]" from the command flag itself (imapserver/select.go:
+// `if readOnly { code = "READ-ONLY" }`) and imapclient fills
+// SelectData.ReadOnly from that response code, never from the server's
+// data.ReadOnly. Enforcement is pinned by TestSelectPinsReadOnlyInSelectData,
+// which asserts checkWritable on a read-only selection.
 func TestExamineMarksSelectionReadOnly(t *testing.T) {
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
@@ -67,6 +73,25 @@ func TestExamineMarksSelectionReadOnly(t *testing.T) {
 	sel, err := c.Select("INBOX", &v2.SelectOptions{ReadOnly: true}).Wait()
 	require.NoError(t, err)
 	assert.True(t, sel.ReadOnly)
+}
+
+// TestIdleDisconnectNoRace tears the connection down while IDLE is running.
+// imapserver/idle.go closes stop and returns without waiting for the session's
+// Idle on EOF, so the idler goroutine outlives the command and must not touch
+// any per-connection state that CLOSE is about to clear. Run under -race.
+func TestIdleDisconnectNoRace(t *testing.T) {
+	for i := 0; i < 15; i++ {
+		c := startServer(t)
+		require.NoError(t, c.Login("u", "p").Wait())
+		_, err := c.Select("INBOX", nil).Wait()
+		require.NoError(t, err)
+
+		_, err = c.Idle()
+		require.NoError(t, err)
+
+		// Client-side disconnect: the server sees EOF inside IDLE.
+		require.NoError(t, c.Close())
+	}
 }
 
 func TestNoopReportsExternalAppend(t *testing.T) {

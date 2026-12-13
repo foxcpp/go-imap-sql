@@ -202,3 +202,28 @@ func TestIdleRacesUnselect(t *testing.T) {
 		require.NoError(t, <-errc)
 	}
 }
+
+// TestRenameUpdatesSelectedName pins the bookkeeping a successful RENAME must
+// preserve. RENAME deliberately does not unselect (v2 leaves the connection
+// Selected across the command), so the adapter retargets its own record of the
+// name instead of dropping the handle.
+func TestRenameUpdatesSelectedName(t *testing.T) {
+	s := newInternalSession(t)
+	require.NoError(t, s.Create("Old", nil))
+	_, err := s.Select("Old", nil)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Rename("Old", "New", nil))
+	assert.True(t, s.isSelected("New"), "the selection must follow the rename")
+	assert.False(t, s.isSelected("Old"))
+}
+
+func TestRenameUnrelatedMailboxKeepsSelection(t *testing.T) {
+	s := newInternalSession(t)
+	require.NoError(t, s.Create("Other", nil))
+	_, err := s.Select("INBOX", nil)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Rename("Other", "Renamed", nil))
+	assert.True(t, s.isSelected("INBOX"))
+}

@@ -2,12 +2,14 @@ package imap2
 
 import (
 	"math"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/emersion/go-imap/backend"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/foxcpp/go-imap-namespace"
 	"github.com/foxcpp/go-imap-sql"
 )
 
@@ -73,6 +75,25 @@ func (s *session) isSelected(name string) bool {
 	return s.mbox != nil && s.mboxName == name
 }
 
+// noteRenamed retargets the recorded selection name after a successful RENAME.
+// The handle stays valid: go-imap-sql keys the mailbox row by name but the open
+// handle holds the numeric id, and v2 leaves the connection Selected across
+// RENAME. INBOX is compared case-insensitively, as everywhere else in IMAP.
+func (s *session) noteRenamed(oldName, newName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mbox == nil {
+		return
+	}
+	same := s.mboxName == oldName
+	if !same && strings.EqualFold(s.mboxName, "INBOX") && strings.EqualFold(oldName, "INBOX") {
+		same = true
+	}
+	if same {
+		s.mboxName = newName
+	}
+}
+
 // Commands not yet implemented return errUnimpl, a tagged NO, so a half-built
 // adapter fails loudly instead of silently answering OK. Every method must at
 // least be declared: imapserver refuses to serve a connection whose capability
@@ -135,18 +156,55 @@ func (s *session) Select(name string, options *imap.SelectOptions) (*imap.Select
 	}, nil
 }
 
+// specialUseCreator is the CREATE-SPECIAL-USE extension go-imap-sql adds on
+// top of backend.User. The v1 interface has no special-use method, so the
+// adapter must type-assert for it.
+type specialUseCreator interface {
+	CreateMailboxSpecial(name, specialUseAttr string) error
+}
+
+// Create implements the CREATE command. A special-use attribute is applied
+// through CreateMailboxSpecial; go-imap-sql accepts only the five standard
+// attributes and reports ErrUnsupportedSpecialAttr for the rest, which
+// translateErr maps to a NO without a response code.
 func (s *session) Create(mailbox string, options *imap.CreateOptions) error {
-	return errUnimpl("Create")
+	if options == nil || len(options.SpecialUse) == 0 {
+		return translateErr(s.user.CreateMailbox(mailbox))
+	}
+	creator, ok := s.user.(specialUseCreator)
+	if !ok {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Code: imap.ResponseCodeServerBug,
+			Text: "CREATE-SPECIAL-USE is not supported",
+		}
+	}
+	return translateErr(creator.CreateMailboxSpecial(mailbox, string(options.SpecialUse[0])))
 }
 
-func (s *session) Delete(mailbox string) error { return errUnimpl("Delete") }
+func (s *session) Delete(mailbox string) error {
+	return translateErr(s.user.DeleteMailbox(mailbox))
+}
 
+// Rename renames the mailbox and retargets the recorded selection name. It does
+// not unselect: v2 leaves the connection Selected across RENAME, and go-imap-sql
+// keys the open handle by numeric id, so the selection survives under the new
+// name.
 func (s *session) Rename(mailbox, newName string, options *imap.RenameOptions) error {
-	return errUnimpl("Rename")
+	if err := s.user.RenameMailbox(mailbox, newName); err != nil {
+		return translateErr(err)
+	}
+	s.noteRenamed(mailbox, newName)
+	return nil
 }
 
-func (s *session) Subscribe(mailbox string) error   { return errUnimpl("Subscribe") }
-func (s *session) Unsubscribe(mailbox string) error { return errUnimpl("Unsubscribe") }
+func (s *session) Subscribe(mailbox string) error {
+	return translateErr(s.user.SetSubscribed(mailbox, true))
+}
+
+func (s *session) Unsubscribe(mailbox string) error {
+	return translateErr(s.user.SetSubscribed(mailbox, false))
+}
 
 func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, options *imap.ListOptions) error {
 	return errUnimpl("List")
@@ -255,7 +313,49 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 	return errUnimpl("Move")
 }
 
-func (s *session) Namespace() (*imap.NamespaceData, error) { return nil, errUnimpl("Namespace") }
+func (s *session) Namespace() (*imap.NamespaceData, error) {
+	// backend.User is the v1 interface; Namespaces is an extension. A backend
+	// that does not implement it has no business advertising NAMESPACE.
+	nsUser, ok := s.user.(interface {
+		Namespaces() ([]namespace.Namespace, []namespace.Namespace, []namespace.Namespace, error)
+	})
+	if !ok {
+		return nil, newClientBug("NAMESPACE is not supported")
+	}
+
+	personal, other, shared, err := nsUser.Namespaces()
+	if err != nil {
+		return nil, translateErr(err)
+	}
+
+	return &imap.NamespaceData{
+		Personal: toV2Namespaces(personal),
+		Other:    toV2Namespaces(other),
+		Shared:   toV2Namespaces(shared),
+	}, nil
+}
+
+// delimRune converts a delimiter string to the rune v2 wants. An empty
+// delimiter means "flat namespace" and v2 encodes 0 as NIL.
+func delimRune(delim string) rune {
+	if delim == "" {
+		return 0
+	}
+	return []rune(delim)[0]
+}
+
+// toV2Namespaces converts the v1 namespace descriptors. A nil slice stays nil
+// so v2 writes NIL for an absent namespace class.
+func toV2Namespaces(ns []namespace.Namespace) []imap.NamespaceDescriptor {
+	if ns == nil {
+		return nil
+	}
+	res := make([]imap.NamespaceDescriptor, len(ns))
+	for i, n := range ns {
+		res[i] = imap.NamespaceDescriptor{Prefix: n.Prefix, Delim: delimRune(n.Delimiter)}
+	}
+	return res
+}
 
 // AppendLimit reports the backend-wide limit. Per-user and per-mailbox
 // overrides are enforced by go-imap-sql itself; math.MaxUint32 means

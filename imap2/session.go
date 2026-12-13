@@ -1,6 +1,8 @@
 package imap2
 
 import (
+	"errors"
+	"io"
 	"math"
 	"strings"
 	"sync"
@@ -8,8 +10,9 @@ import (
 
 	v1 "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/backend"
-	"github.com/emersion/go-imap/v2"
+	v2 "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
+	mess "github.com/foxcpp/go-imap-mess"
 	"github.com/foxcpp/go-imap-namespace"
 	"github.com/foxcpp/go-imap-sql"
 )
@@ -90,6 +93,17 @@ func (s *session) isSelected(name string) bool {
 	return s.mbox != nil && s.mboxName == name
 }
 
+// checkSelected returns the selected mailbox, or a client-bug error when the
+// session has no selection. Reads go through selected() so the Idle goroutine
+// can never observe a torn field.
+func (s *session) checkSelected() (backend.Mailbox, error) {
+	mbox, _ := s.selected()
+	if mbox == nil {
+		return nil, &v2.Error{Type: v2.StatusResponseTypeBad, Code: v2.ResponseCodeClientBug, Text: "No mailbox selected"}
+	}
+	return mbox, nil
+}
+
 // noteRenamed retargets the recorded selection name after a successful RENAME.
 // The handle and uidMap stay valid: go-imap-sql keys mailbox rows by name, but
 // the open handle holds the numeric id, and v2 leaves the connection Selected
@@ -150,7 +164,7 @@ func (s *session) Login(username, password string) error {
 // Select implements the SELECT and EXAMINE commands. imapserver has already
 // unselected a previously selected mailbox before calling this, but the
 // lifecycle is also reachable through a session that selected directly.
-func (s *session) Select(name string, options *imap.SelectOptions) (*imap.SelectData, error) {
+func (s *session) Select(name string, options *v2.SelectOptions) (*v2.SelectData, error) {
 	if mbox, _ := s.selected(); mbox != nil {
 		if err := s.Unselect(); err != nil {
 			return nil, err
@@ -168,13 +182,13 @@ func (s *session) Select(name string, options *imap.SelectOptions) (*imap.Select
 
 	s.setSelection(mbox, name, readOnly)
 
-	return &imap.SelectData{
+	return &v2.SelectData{
 		Flags:             toV2Flags(status.Flags),
 		PermanentFlags:    toV2Flags(status.PermanentFlags),
 		NumMessages:       status.Messages,
 		FirstUnseenSeqNum: status.UnseenSeqNum,
 		NumRecent:         status.Recent,
-		UIDNext:           imap.UID(status.UidNext),
+		UIDNext:           v2.UID(status.UidNext),
 		UIDValidity:       status.UidValidity,
 		NoModSeq:          true,
 		ReadOnly:          readOnly,
@@ -189,21 +203,21 @@ func (s *session) Select(name string, options *imap.SelectOptions) (*imap.Select
 // CreateMailboxSpecial carries a single attribute, so a CREATE naming more than
 // one is refused rather than creating a mailbox with only the first: RFC 6154 §3
 // requires a NO when the server cannot honour the whole request.
-func (s *session) Create(mailbox string, options *imap.CreateOptions) error {
+func (s *session) Create(mailbox string, options *v2.CreateOptions) error {
 	if options == nil || len(options.SpecialUse) == 0 {
 		return translateErr(s.user.CreateMailbox(mailbox))
 	}
 	if len(options.SpecialUse) > 1 {
-		return &imap.Error{
-			Type: imap.StatusResponseTypeNo,
+		return &v2.Error{
+			Type: v2.StatusResponseTypeNo,
 			Text: "CREATE with multiple special-use attributes is not supported",
 		}
 	}
 	creator, ok := s.user.(specialUseCreator)
 	if !ok {
-		return &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Code: imap.ResponseCodeServerBug,
+		return &v2.Error{
+			Type: v2.StatusResponseTypeNo,
+			Code: v2.ResponseCodeServerBug,
 			Text: "CREATE-SPECIAL-USE is not supported",
 		}
 	}
@@ -216,8 +230,8 @@ func (s *session) Create(mailbox string, options *imap.CreateOptions) error {
 // U+0130 "İ", which lowercases to "i" and would otherwise reach core.
 func (s *session) Delete(mailbox string) error {
 	if strings.ToLower(mailbox) == "inbox" {
-		return &imap.Error{
-			Type: imap.StatusResponseTypeNo,
+		return &v2.Error{
+			Type: v2.StatusResponseTypeNo,
 			Text: "INBOX cannot be deleted",
 		}
 	}
@@ -228,7 +242,7 @@ func (s *session) Delete(mailbox string) error {
 // not unselect: v2 leaves the connection Selected across RENAME, and go-imap-sql
 // keys the open handle by numeric id, so the selection survives under the new
 // name.
-func (s *session) Rename(mailbox, newName string, options *imap.RenameOptions) error {
+func (s *session) Rename(mailbox, newName string, options *v2.RenameOptions) error {
 	if err := s.user.RenameMailbox(mailbox, newName); err != nil {
 		return translateErr(err)
 	}
@@ -266,17 +280,17 @@ func (s *session) Unsubscribe(mailbox string) error {
 // ChildInfo.Subscribed as RFC 5258 §3.5 RECURSIVEMATCH intent and synthesises
 // \Noselect parents. Both diverge from what v1 emits, so LSUB forwards
 // \HasChildren/\HasNoChildren only.
-func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, options *imap.ListOptions) error {
+func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, options *v2.ListOptions) error {
 	if options == nil {
-		options = &imap.ListOptions{}
+		options = &v2.ListOptions{}
 	}
 
 	// An empty pattern is the hierarchy-root query. v2's readListCmd drops
 	// empty patterns, so `LIST "" ""` arrives as an empty slice; imaptest
 	// binds $sep/$root from this single reply.
 	if len(patterns) == 0 {
-		return w.WriteList(&imap.ListData{
-			Attrs: []imap.MailboxAttr{imap.MailboxAttrNoSelect},
+		return w.WriteList(&v2.ListData{
+			Attrs: []v2.MailboxAttr{v2.MailboxAttrNoSelect},
 			Delim: pathDelim,
 		})
 	}
@@ -317,10 +331,10 @@ func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, 
 		// LIST only RETURN (SUBSCRIBED) asks for the attribute, and the map is
 		// nil otherwise.
 		if options.SelectSubscribed || subscribed[info.Name] {
-			attrs = append(attrs, imap.MailboxAttrSubscribed)
+			attrs = append(attrs, v2.MailboxAttrSubscribed)
 		}
 
-		data := &imap.ListData{
+		data := &v2.ListData{
 			Attrs:   attrs,
 			Delim:   pathDelim,
 			Mailbox: info.Name,
@@ -357,10 +371,10 @@ func matchesAny(name, ref string, patterns []string) bool {
 // rather than compared against a single element.
 func hasSpecialUse(attrs []string) bool {
 	for _, attr := range attrs {
-		switch imap.MailboxAttr(attr) {
-		case imap.MailboxAttrAll, imap.MailboxAttrArchive, imap.MailboxAttrDrafts,
-			imap.MailboxAttrFlagged, imap.MailboxAttrJunk, imap.MailboxAttrSent,
-			imap.MailboxAttrTrash, imap.MailboxAttrImportant:
+		switch v2.MailboxAttr(attr) {
+		case v2.MailboxAttrAll, v2.MailboxAttrArchive, v2.MailboxAttrDrafts,
+			v2.MailboxAttrFlagged, v2.MailboxAttrJunk, v2.MailboxAttrSent,
+			v2.MailboxAttrTrash, v2.MailboxAttrImportant:
 			return true
 		}
 	}
@@ -369,11 +383,11 @@ func hasSpecialUse(attrs []string) bool {
 
 // statusItems converts v2 STATUS options into the v1 items to query.
 //
-// UIDNEXT and UIDVALIDITY are always requested: imap.StatusData carries them as
+// UIDNEXT and UIDVALIDITY are always requested: v2.StatusData carries them as
 // non-pointer fields, so a zero there would report a nonexistent value rather
 // than "not asked for". The remaining items are requested only when asked, as
 // in v1, so the backend does not run queries whose results are then dropped.
-func statusItems(options *imap.StatusOptions) []v1.StatusItem {
+func statusItems(options *v2.StatusOptions) []v1.StatusItem {
 	items := []v1.StatusItem{v1.StatusUidNext, v1.StatusUidValidity}
 	if options.NumMessages {
 		items = append(items, v1.StatusMessages)
@@ -392,7 +406,7 @@ func statusItems(options *imap.StatusOptions) []v1.StatusItem {
 
 // toV2Status maps a v1 mailbox status onto v2.
 //
-// It reads the struct fields, not st.Items: imap.NewMailboxStatus seeds Items
+// It reads the struct fields, not st.Items: v2.NewMailboxStatus seeds Items
 // with nil values, and only the fields ever hold real data.
 //
 // NumDeleted, Size and DeletedStorage have no backing query, so their pointers
@@ -409,10 +423,10 @@ func statusItems(options *imap.StatusOptions) []v1.StatusItem {
 // A zero AppendLimit cannot be told apart from "no limit configured" through
 // this API, and the latter is what v1's Capabilities reports, so the v2 field
 // stays nil and the reply carries APPENDLIMIT NIL.
-func toV2Status(mailbox string, st *v1.MailboxStatus, options *imap.StatusOptions) *imap.StatusData {
-	data := &imap.StatusData{
+func toV2Status(mailbox string, st *v1.MailboxStatus, options *v2.StatusOptions) *v2.StatusData {
+	data := &v2.StatusData{
 		Mailbox:     mailbox,
-		UIDNext:     imap.UID(st.UidNext),
+		UIDNext:     v2.UID(st.UidNext),
 		UIDValidity: st.UidValidity,
 	}
 	if options.NumMessages {
@@ -433,9 +447,9 @@ func toV2Status(mailbox string, st *v1.MailboxStatus, options *imap.StatusOption
 
 // Status implements STATUS. The reply is built from the v1 struct fields and
 // the requested items, never from st.Items, whose values are nil placeholders.
-func (s *session) Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+func (s *session) Status(mailbox string, options *v2.StatusOptions) (*v2.StatusData, error) {
 	if options == nil {
-		options = &imap.StatusOptions{}
+		options = &v2.StatusOptions{}
 	}
 
 	st, err := s.user.Status(mailbox, statusItems(options))
@@ -445,7 +459,7 @@ func (s *session) Status(mailbox string, options *imap.StatusOptions) (*imap.Sta
 	return toV2Status(mailbox, st, options), nil
 }
 
-func (s *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
+func (s *session) Append(mailbox string, r v2.LiteralReader, options *v2.AppendOptions) (*v2.AppendData, error) {
 	return nil, errUnimpl("Append")
 }
 
@@ -520,39 +534,187 @@ func (s *session) Unselect() error {
 	return mbox.Close()
 }
 
-func (s *session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
+func (s *session) Expunge(w *imapserver.ExpungeWriter, uids *v2.UIDSet) error {
 	return errUnimpl("Expunge")
 }
 
-func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, options *imap.SearchOptions) (*imap.SearchData, error) {
+func (s *session) Search(kind imapserver.NumKind, criteria *v2.SearchCriteria, options *v2.SearchOptions) (*v2.SearchData, error) {
 	return nil, errUnimpl("Search")
 }
 
-func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
-	return errUnimpl("Fetch")
+func (s *session) Fetch(w *imapserver.FetchWriter, numSet v2.NumSet, options *v2.FetchOptions) error {
+	// "$" (SEARCHRES) is a zero-length UIDSet distinguished only by pointer
+	// identity, and toV1SeqSet would degrade it to an empty set: a silent
+	// no-op instead of "the last SEARCH result". SEARCHRES is not advertised,
+	// so this only fires on a client that sends it unprompted.
+	if v2.IsSearchRes(numSet) {
+		return newClientBug("SEARCHRES is not supported")
+	}
+	if options == nil {
+		options = &v2.FetchOptions{}
+	}
+
+	mbox, err := s.checkSelected()
+	if err != nil {
+		return err
+	}
+
+	seqset, uid := toV1SeqSet(numSet)
+
+	items := make([]v1.FetchItem, 0, len(options.BodySection)+6)
+	if options.UID {
+		items = append(items, v1.FetchUid)
+	}
+	if options.Flags {
+		items = append(items, v1.FetchFlags)
+	}
+	if options.InternalDate {
+		items = append(items, v1.FetchInternalDate)
+	}
+	if options.RFC822Size {
+		items = append(items, v1.FetchRFC822Size)
+	}
+	if options.Envelope {
+		items = append(items, v1.FetchEnvelope)
+	}
+	if options.BodyStructure != nil {
+		// The extended flag must match what the client asked for: v2's
+		// WriteBodyStructure panics when an extended request is answered with
+		// a non-extended structure, and the backend strips extension data for
+		// FetchBody.
+		if options.BodyStructure.Extended {
+			items = append(items, v1.FetchBodyStructure)
+		} else {
+			items = append(items, v1.FetchBody)
+		}
+	}
+
+	// v1 pairs one header-field list with a NotFields flag, while v2 keeps two
+	// lists; the parallel slices keep the pairing with the v2 sections for the
+	// response loop.
+	v2Sections := make([]*v2.FetchItemBodySection, 0, len(options.BodySection))
+	v1Sections := make([]*v1.BodySectionName, 0, len(options.BodySection))
+	for _, section := range options.BodySection {
+		fields := section.HeaderFields
+		if len(fields) == 0 {
+			fields = section.HeaderFieldsNot
+		}
+		v1Sect := &v1.BodySectionName{
+			BodyPartName: v1.BodyPartName{
+				Specifier: v1.PartSpecifier(section.Specifier),
+				Path:      section.Part,
+				Fields:    fields,
+				NotFields: len(section.HeaderFieldsNot) > 0,
+			},
+			Peek:    section.Peek,
+			Partial: partial(section.Partial),
+		}
+		items = append(items, v1Sect.FetchItem())
+		v2Sections = append(v2Sections, section)
+		v1Sections = append(v1Sections, v1Sect)
+	}
+
+	// Reaching these needs a capability the adapter does not advertise.
+	if options.ModSeq || len(options.BinarySection) > 0 || len(options.BinarySectionSize) > 0 {
+		return &v2.Error{Type: v2.StatusResponseTypeBad, Text: "unsupported fetch item"}
+	}
+
+	msgs := make(chan *v1.Message, 16)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- mbox.ListMessages(uid, seqset, items, msgs)
+	}()
+
+	var writeErr error
+	for msg := range msgs {
+		if writeErr != nil {
+			// Keep draining: ListMessages blocks on the channel and leaks
+			// otherwise, and the response is already broken.
+			continue
+		}
+		writeErr = writeFetchMessage(w, msg, options, v2Sections, v1Sections)
+	}
+
+	if writeErr != nil {
+		return writeErr
+	}
+	if err := <-errCh; !errors.Is(err, mess.ErrNoMessages) {
+		return err
+	}
+	return nil
 }
 
-func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) (*imap.StoreData, error) {
+// writeFetchMessage writes one FETCH response. Items are written only when the
+// client asked for them, except FLAGS: go-imap-sql adds FetchFlags to the item
+// list whenever it sets \Seen, and RFC 3501 §7.4.2 requires the new flags to be
+// reported, so a non-nil Flags slice is always written.
+func writeFetchMessage(w *imapserver.FetchWriter, msg *v1.Message, options *v2.FetchOptions,
+	v2Sections []*v2.FetchItemBodySection, v1Sections []*v1.BodySectionName) error {
+
+	mw := w.CreateMessage(msg.SeqNum)
+
+	if options.UID {
+		mw.WriteUID(v2.UID(msg.Uid))
+	}
+	if msg.Flags != nil {
+		mw.WriteFlags(toV2Flags(msg.Flags))
+	}
+	if options.InternalDate {
+		mw.WriteInternalDate(msg.InternalDate)
+	}
+	if options.RFC822Size {
+		mw.WriteRFC822Size(int64(msg.Size))
+	}
+	// The converters dereference their argument, so both sides must be
+	// non-nil; the backend leaves them nil when it could not synthesise the
+	// item.
+	if options.Envelope && msg.Envelope != nil {
+		mw.WriteEnvelope(toV2Envelope(msg.Envelope))
+	}
+	if options.BodyStructure != nil && msg.BodyStructure != nil {
+		mw.WriteBodyStructure(toV2BodyStructure(msg.BodyStructure))
+	}
+
+	for i, section := range v2Sections {
+		lit := lookupBody(msg, v1Sections[i])
+		// The declared literal size must match the bytes written: v2's
+		// literalWriter errors both on overflow and on a short close.
+		bw := mw.WriteBodySection(section, int64(lit.Len()))
+		if _, err := io.Copy(bw, lit); err != nil {
+			// The literal is already broken (wrong byte count); the copy error
+			// is the one worth reporting.
+			_ = bw.Close()
+			return err
+		}
+		if err := bw.Close(); err != nil {
+			return err
+		}
+	}
+
+	return mw.Close()
+}
+
+func (s *session) Store(w *imapserver.FetchWriter, numSet v2.NumSet, flags *v2.StoreFlags, options *v2.StoreOptions) (*v2.StoreData, error) {
 	return nil, errUnimpl("Store")
 }
 
-func (s *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) {
+func (s *session) Copy(numSet v2.NumSet, dest string) (*v2.CopyData, error) {
 	return nil, errUnimpl("Copy")
 }
 
-func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string) error {
+func (s *session) Move(w *imapserver.MoveWriter, numSet v2.NumSet, dest string) error {
 	return errUnimpl("Move")
 }
 
-func (s *session) Namespace() (*imap.NamespaceData, error) {
+func (s *session) Namespace() (*v2.NamespaceData, error) {
 	// backend.User is the v1 interface; Namespaces is an extension. A backend
 	// that does not implement it has no business advertising NAMESPACE, so this
 	// is a server fault, the same shape Create uses for CREATE-SPECIAL-USE.
 	nsUser, ok := s.user.(namespaceProvider)
 	if !ok {
-		return nil, &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Code: imap.ResponseCodeServerBug,
+		return nil, &v2.Error{
+			Type: v2.StatusResponseTypeNo,
+			Code: v2.ResponseCodeServerBug,
 			Text: "NAMESPACE is not supported",
 		}
 	}
@@ -562,7 +724,7 @@ func (s *session) Namespace() (*imap.NamespaceData, error) {
 		return nil, translateErr(err)
 	}
 
-	return &imap.NamespaceData{
+	return &v2.NamespaceData{
 		Personal: toV2Namespaces(personal),
 		Other:    toV2Namespaces(other),
 		Shared:   toV2Namespaces(shared),
@@ -580,13 +742,13 @@ func delimRune(delim string) rune {
 
 // toV2Namespaces converts the v1 namespace descriptors. A nil slice stays nil
 // so v2 writes NIL for an absent namespace class.
-func toV2Namespaces(ns []namespace.Namespace) []imap.NamespaceDescriptor {
+func toV2Namespaces(ns []namespace.Namespace) []v2.NamespaceDescriptor {
 	if ns == nil {
 		return nil
 	}
-	res := make([]imap.NamespaceDescriptor, len(ns))
+	res := make([]v2.NamespaceDescriptor, len(ns))
 	for i, n := range ns {
-		res[i] = imap.NamespaceDescriptor{Prefix: n.Prefix, Delim: delimRune(n.Delimiter)}
+		res[i] = v2.NamespaceDescriptor{Prefix: n.Prefix, Delim: delimRune(n.Delimiter)}
 	}
 	return res
 }

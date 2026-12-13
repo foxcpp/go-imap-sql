@@ -4,7 +4,9 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	v1 "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -79,3 +81,15 @@ func (l v1lit) Read(p []byte) (int, error) { return l.r.Read(p) }
 func (l v1lit) Len() int                   { return l.n }
 
 func v1literal(r io.Reader, n int) v1.Literal { return v1lit{r: r, n: n} }
+
+// seedMsg delivers one raw RFC 5322 message through the backend instead of the
+// wire, so tests runnable before APPEND exists can still populate a mailbox.
+// flags are v1 flag strings (e.g. string(v2.FlagSeen)) or nil.
+func seedMsg(t *testing.T, bkd *imapsql.Backend, mailbox, raw string, flags []string) {
+	t.Helper()
+
+	u, err := bkd.GetOrCreateUser("u")
+	require.NoError(t, err)
+	require.NoError(t, u.CreateMessage(mailbox, flags, time.Time{},
+		v1literal(strings.NewReader(raw), len(raw)), nil))
+}

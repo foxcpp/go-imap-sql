@@ -1,7 +1,6 @@
 package imap2_test
 
 import (
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,37 +58,42 @@ func TestListSpecialUseFiltering(t *testing.T) {
 	require.NoError(t, c.Create("Sent", &v2.CreateOptions{
 		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrSent},
 	}).Wait())
-	// Two distinct roles, so an implementation that only recognises one
-	// attribute cannot pass. \All and \Flagged are rejected by
-	// CreateMailboxSpecial, so those can only be covered at unit level.
 	require.NoError(t, c.Create("Junk", &v2.CreateOptions{
 		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrJunk},
 	}).Wait())
+	require.NoError(t, c.Create("Drafts", &v2.CreateOptions{
+		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrDrafts},
+	}).Wait())
+	require.NoError(t, c.Create("Trash", &v2.CreateOptions{
+		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrTrash},
+	}).Wait())
+	require.NoError(t, c.Create("Archive", &v2.CreateOptions{
+		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrArchive},
+	}).Wait())
+	// Five distinct roles, so an implementation that only recognises a subset
+	// cannot pass. CreateMailboxSpecial rejects \All, \Flagged and \Important
+	// (user.go), so those three can only be covered at unit level.
 
 	data, err := c.List("", "*", &v2.ListOptions{SelectSpecialUse: true}).Collect()
 	require.NoError(t, err)
 
+	roles := map[string]v2.MailboxAttr{
+		"Sent":    v2.MailboxAttrSent,
+		"Junk":    v2.MailboxAttrJunk,
+		"Drafts":  v2.MailboxAttrDrafts,
+		"Trash":   v2.MailboxAttrTrash,
+		"Archive": v2.MailboxAttrArchive,
+	}
 	var names []string
 	for _, d := range data {
 		names = append(names, d.Mailbox)
-		assert.True(t, hasRoleAttr(d.Attrs), "mailbox %q has no role attribute", d.Mailbox)
+		want, ok := roles[d.Mailbox]
+		require.True(t, ok, "mailbox %q has no role and must not be listed", d.Mailbox)
+		// Exact role per mailbox: a mutant that stamps the same role on every
+		// mailbox must fail here.
+		assert.Contains(t, d.Attrs, want, "mailbox %q must carry its own role %q", d.Mailbox, want)
 	}
-	assert.ElementsMatch(t, []string{"Junk", "Sent"}, names)
-}
-
-// hasRoleAttr reports whether attrs contains any RFC 6154 role attribute.
-func hasRoleAttr(attrs []v2.MailboxAttr) bool {
-	roles := []v2.MailboxAttr{
-		v2.MailboxAttrAll, v2.MailboxAttrArchive, v2.MailboxAttrDrafts,
-		v2.MailboxAttrFlagged, v2.MailboxAttrJunk, v2.MailboxAttrSent,
-		v2.MailboxAttrTrash, v2.MailboxAttrImportant,
-	}
-	for _, r := range roles {
-		if slices.Contains(attrs, r) {
-			return true
-		}
-	}
-	return false
+	assert.ElementsMatch(t, []string{"Archive", "Drafts", "Junk", "Sent", "Trash"}, names)
 }
 
 func TestListSubscribedAttributeOnlyOnRequest(t *testing.T) {
@@ -195,8 +199,15 @@ func TestStatusValues(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, data.NumMessages)
 	require.NotNil(t, data.NumUnseen)
+	// NumRecent is never requested here, so st.Recent stays 0: a mutant that
+	// sourced MESSAGES from st.Recent dies on this value only incidentally. The
+	// test does not claim MESSAGES/RECENT provenance is independently pinned.
 	assert.Equal(t, uint32(2), *data.NumMessages, "MESSAGES comes from st.Messages")
 	assert.Equal(t, uint32(1), *data.NumUnseen, "UNSEEN comes from st.Unseen, not MESSAGES")
+	// UIDNEXT is the next unused UID. A swap mutant puts a random uint32 here,
+	// so this single assertion is what kills it; the UIDVALIDITY assertions
+	// below are secondary and ride on a PRNG value (createMbox uses
+	// prng.Uint32()), so do not rely on them alone.
 	assert.Equal(t, v2.UID(3), data.UIDNext, "UIDNEXT is the next unused UID, not UIDVALIDITY")
 	assert.NotZero(t, data.UIDValidity, "UIDVALIDITY must be populated")
 	assert.NotEqual(t, v2.UID(data.UIDValidity), data.UIDNext,
@@ -206,15 +217,17 @@ func TestStatusValues(t *testing.T) {
 // TestStatusAppendLimitSkipsZero pins that a backend reporting no limit
 // leaves the v2 field nil so the wire carries APPENDLIMIT NIL rather than
 // APPENDLIMIT 0. The test server sets no Opts.MaxMsgBytes.
+//
+// The adaptor's nil is not directly visible through imapclient: readStatusAttVal
+// decodes "APPENDLIMIT NIL" into a non-nil *uint32 holding ^uint32(0). Asserting
+// that sentinel is the closest proxy available without a raw TCP connection, and
+// it still distinguishes NIL from 0.
 func TestStatusAppendLimitSkipsZero(t *testing.T) {
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
 
 	data, err := c.Status("INBOX", &v2.StatusOptions{AppendLimit: true}).Wait()
 	require.NoError(t, err)
-	// imapclient cannot express the NIL: readStatusAttVal turns APPENDLIMIT
-	// NIL into a non-nil pointer holding ^uint32(0), so the sentinel is what
-	// distinguishes "no limit" from a literal APPENDLIMIT 0 on the wire.
 	require.NotNil(t, data.AppendLimit)
 	assert.Equal(t, ^uint32(0), *data.AppendLimit,
 		"no configured limit must be encoded as APPENDLIMIT NIL, not 0")

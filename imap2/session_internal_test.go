@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	imapv1 "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/backend"
 	v2 "github.com/emersion/go-imap/v2"
 	"github.com/foxcpp/go-imap-sql"
@@ -328,4 +329,39 @@ func TestNamespaceAbsentClassesStayNil(t *testing.T) {
 	assert.Nil(t, ns.Other, "an absent namespace class must be NIL, not an empty list")
 	assert.Nil(t, ns.Shared)
 	assert.Nil(t, toV2Namespaces(nil))
+}
+
+// statusFailingUser wraps a backend.User so Status fails for one mailbox name.
+// Everything else delegates, so ListMailboxes still reports the mailbox and the
+// failure happens only when List tries to attach its STATUS data.
+type statusFailingUser struct {
+	backend.User
+	failName string
+}
+
+func (u statusFailingUser) Status(name string, items []imapv1.StatusItem) (*imapv1.MailboxStatus, error) {
+	if name == u.failName {
+		return nil, backend.ErrNoSuchMailbox
+	}
+	return u.User.Status(name, items)
+}
+
+// TestListStatusErrorPropagates fences the per-mailbox STATUS call inside LIST
+// RETURN (STATUS): a failure there must abort the command rather than leave the
+// mailbox out of the reply. The only reachable trigger through the real backend
+// is a DELETE racing the LIST, so the user is wrapped instead.
+func TestListStatusErrorPropagates(t *testing.T) {
+	s := newInternalSession(t)
+	require.NoError(t, s.Create("Box", &v2.CreateOptions{}))
+
+	s.mu.Lock()
+	s.user = statusFailingUser{User: s.user, failName: "Box"}
+	s.mu.Unlock()
+
+	// The pattern matches only the failing mailbox, so WriteList is never
+	// reached and the nil ListWriter is safe; only the error path runs.
+	err := s.List(nil, "", []string{"Box"}, &v2.ListOptions{
+		ReturnStatus: &v2.StatusOptions{NumMessages: true},
+	})
+	require.Error(t, err, "a per-mailbox STATUS failure must abort LIST, not be swallowed")
 }

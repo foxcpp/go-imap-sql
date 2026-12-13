@@ -253,8 +253,13 @@ func (s *session) Unsubscribe(mailbox string) error {
 // input, so a non-subscribed parent of a subscribed child is never returned,
 // with or without \NonExistent CHILDINFO marking; RFC 5258 §3.5 RECURSIVEMATCH
 // selection would require that parent to be reported. Neither LIST-EXTENDED nor
-// the \NonExistent attribute is advertised, and this reproduces v1's LSUB
-// output.
+// the \NonExistent attribute is advertised.
+//
+// LSUB output is not byte-identical to v1's: handleLSub sets
+// SelectSubscribed, which makes the attribute rule below append \Subscribed
+// unconditionally, so the wire carries
+// `* LSUB (\HasChildren \Subscribed) "." "Parent"` where v1 emitted
+// `* LSUB (\HasChildren) "." "Parent"`.
 //
 // ChildInfo is deliberately never set: imapserver appends CHILDINFO extended
 // data to every reply whenever it is non-nil, and writeLSub reads
@@ -395,7 +400,10 @@ func statusItems(options *imap.StatusOptions) []v1.StatusItem {
 // to write a reply with a requested-but-nil item, so a client asking for
 // DELETED or SIZE gets NO [SERVERBUG]. Only DELETED-STORAGE is gated earlier,
 // by checkStatusOptions, which requires QUOTA=RES-STORAGE. STATUS=SIZE and QUOTA
-// are not in Caps(), so a capability-respecting client asks for neither.
+// are not in Caps(), so a capability-respecting client asks for neither — but
+// DELETED needs no capability (plain RFC 3501 §6.3.10), so any conformant
+// IMAP4rev1 client can reach the SERVERBUG by asking for it. This is a known
+// gap, not a mitigated one.
 // HighestModSeq is a non-pointer field, always written as 0 when requested.
 //
 // A zero AppendLimit cannot be told apart from "no limit configured" through

@@ -248,6 +248,14 @@ func (s *session) Unsubscribe(mailbox string) error {
 // every mailbox, so the work here is matching patterns, filtering the
 // SPECIAL-USE select option and translating attributes.
 //
+// SelectRecursiveMatch is not honoured. LSUB and LIST (SUBSCRIBED
+// RECURSIVEMATCH) reach this method with only the subscribed mailboxes as
+// input, so a non-subscribed parent of a subscribed child is never returned,
+// with or without \NonExistent CHILDINFO marking; RFC 5258 §3.5 RECURSIVEMATCH
+// selection would require that parent to be reported. Neither LIST-EXTENDED nor
+// the \NonExistent attribute is advertised, and this reproduces v1's LSUB
+// output.
+//
 // ChildInfo is deliberately never set: imapserver appends CHILDINFO extended
 // data to every reply whenever it is non-nil, and writeLSub reads
 // ChildInfo.Subscribed as RFC 5258 §3.5 RECURSIVEMATCH intent and synthesises
@@ -339,7 +347,9 @@ func matchesAny(name, ref string, patterns []string) bool {
 }
 
 // hasSpecialUse reports whether the v1 attribute list carries an RFC 6154 (or
-// RFC 8457) role attribute. go-imap-sql stores one role per mailbox.
+// RFC 8457) role attribute. go-imap-sql stores at most one role per mailbox,
+// mixed with the \HasChildren/\HasNoChildren flag, so the list is scanned
+// rather than compared against a single element.
 func hasSpecialUse(attrs []string) bool {
 	for _, attr := range attrs {
 		switch imap.MailboxAttr(attr) {
@@ -378,8 +388,15 @@ func statusItems(options *imap.StatusOptions) []v1.StatusItem {
 // toV2Status maps a v1 mailbox status onto v2.
 //
 // It reads the struct fields, not st.Items: imap.NewMailboxStatus seeds Items
-// with nil values, and only the fields ever hold real data. NumDeleted, Size,
-// DeletedStorage and HighestModSeq have no backing query and stay zero.
+// with nil values, and only the fields ever hold real data.
+//
+// NumDeleted, Size and DeletedStorage have no backing query, so their pointers
+// stay nil. That is not silently tolerated: imapserver's checkStatusData refuses
+// to write a reply with a requested-but-nil item, so a client asking for
+// DELETED or SIZE gets NO [SERVERBUG]. Only DELETED-STORAGE is gated earlier,
+// by checkStatusOptions, which requires QUOTA=RES-STORAGE. STATUS=SIZE and QUOTA
+// are not in Caps(), so a capability-respecting client asks for neither.
+// HighestModSeq is a non-pointer field, always written as 0 when requested.
 //
 // A zero AppendLimit cannot be told apart from "no limit configured" through
 // this API, and the latter is what v1's Capabilities reports, so the v2 field

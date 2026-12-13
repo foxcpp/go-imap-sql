@@ -1,7 +1,10 @@
 package imap2_test
 
 import (
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	v2 "github.com/emersion/go-imap/v2"
 	"github.com/stretchr/testify/assert"
@@ -56,16 +59,37 @@ func TestListSpecialUseFiltering(t *testing.T) {
 	require.NoError(t, c.Create("Sent", &v2.CreateOptions{
 		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrSent},
 	}).Wait())
+	// Two distinct roles, so an implementation that only recognises one
+	// attribute cannot pass. \All and \Flagged are rejected by
+	// CreateMailboxSpecial, so those can only be covered at unit level.
+	require.NoError(t, c.Create("Junk", &v2.CreateOptions{
+		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrJunk},
+	}).Wait())
 
 	data, err := c.List("", "*", &v2.ListOptions{SelectSpecialUse: true}).Collect()
 	require.NoError(t, err)
 
 	var names []string
 	for _, d := range data {
-		assert.Contains(t, d.Attrs, v2.MailboxAttrSent, "mailbox %q", d.Mailbox)
 		names = append(names, d.Mailbox)
+		assert.True(t, hasRoleAttr(d.Attrs), "mailbox %q has no role attribute", d.Mailbox)
 	}
-	assert.ElementsMatch(t, []string{"Sent"}, names)
+	assert.ElementsMatch(t, []string{"Junk", "Sent"}, names)
+}
+
+// hasRoleAttr reports whether attrs contains any RFC 6154 role attribute.
+func hasRoleAttr(attrs []v2.MailboxAttr) bool {
+	roles := []v2.MailboxAttr{
+		v2.MailboxAttrAll, v2.MailboxAttrArchive, v2.MailboxAttrDrafts,
+		v2.MailboxAttrFlagged, v2.MailboxAttrJunk, v2.MailboxAttrSent,
+		v2.MailboxAttrTrash, v2.MailboxAttrImportant,
+	}
+	for _, r := range roles {
+		if slices.Contains(attrs, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestListSubscribedAttributeOnlyOnRequest(t *testing.T) {
@@ -115,6 +139,25 @@ func TestListSubscribedOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, data, 1)
 	assert.Equal(t, "Box", data[0].Mailbox)
+	// SelectSubscribed means every returned mailbox is subscribed, so the
+	// attribute must be attached without any Return option.
+	assert.Contains(t, data[0].Attrs, v2.MailboxAttrSubscribed)
+}
+
+// TestListPlainIncludesUnsubscribed pins that the subscribed flag is only
+// passed to ListMailboxes when the client asked for it: defaulting to the
+// subscribed-only query would silently hide every unsubscribed mailbox.
+func TestListPlainIncludesUnsubscribed(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("Box", nil).Wait())
+	require.NoError(t, c.Unsubscribe("Box").Wait())
+
+	data, err := c.List("", "Box", nil).Collect()
+	require.NoError(t, err)
+	require.Len(t, data, 1, "a plain LIST must return unsubscribed mailboxes")
+	assert.Equal(t, "Box", data[0].Mailbox)
+	assert.NotContains(t, data[0].Attrs, v2.MailboxAttrSubscribed)
 }
 
 func TestStatusRequestedItemsOnly(t *testing.T) {
@@ -129,6 +172,74 @@ func TestStatusRequestedItemsOnly(t *testing.T) {
 	// pointer fields reveal what the client actually asked for.
 	assert.Nil(t, data.NumUnseen)
 	assert.Nil(t, data.Size)
+}
+
+// TestStatusValues pins the value mapping, not just pointer presence: a
+// swapped or mis-sourced field would silently break client resync.
+func TestStatusValues(t *testing.T) {
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	u, err := bkd.GetOrCreateUser("u")
+	require.NoError(t, err)
+	// Seeded through the backend because APPEND and STORE arrive in Task 10.
+	seenRaw := "Subject: one\r\n\r\n1\r\n"
+	unseenRaw := "Subject: two\r\n\r\n2\r\n"
+	require.NoError(t, u.CreateMessage("INBOX", nil, time.Time{},
+		v1literal(strings.NewReader(seenRaw), len(seenRaw)), nil))
+	require.NoError(t, u.CreateMessage("INBOX", []string{string(v2.FlagSeen)}, time.Time{},
+		v1literal(strings.NewReader(unseenRaw), len(unseenRaw)), nil))
+
+	data, err := c.Status("INBOX", &v2.StatusOptions{
+		NumMessages: true, NumUnseen: true, UIDNext: true, UIDValidity: true,
+	}).Wait()
+	require.NoError(t, err)
+	require.NotNil(t, data.NumMessages)
+	require.NotNil(t, data.NumUnseen)
+	assert.Equal(t, uint32(2), *data.NumMessages, "MESSAGES comes from st.Messages")
+	assert.Equal(t, uint32(1), *data.NumUnseen, "UNSEEN comes from st.Unseen, not MESSAGES")
+	assert.Equal(t, v2.UID(3), data.UIDNext, "UIDNEXT is the next unused UID, not UIDVALIDITY")
+	assert.NotZero(t, data.UIDValidity, "UIDVALIDITY must be populated")
+	assert.NotEqual(t, v2.UID(data.UIDValidity), data.UIDNext,
+		"UIDNEXT and UIDVALIDITY must not be swapped")
+}
+
+// TestStatusAppendLimitSkipsZero pins that a backend reporting no limit
+// leaves the v2 field nil so the wire carries APPENDLIMIT NIL rather than
+// APPENDLIMIT 0. The test server sets no Opts.MaxMsgBytes.
+func TestStatusAppendLimitSkipsZero(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	data, err := c.Status("INBOX", &v2.StatusOptions{AppendLimit: true}).Wait()
+	require.NoError(t, err)
+	// imapclient cannot express the NIL: readStatusAttVal turns APPENDLIMIT
+	// NIL into a non-nil pointer holding ^uint32(0), so the sentinel is what
+	// distinguishes "no limit" from a literal APPENDLIMIT 0 on the wire.
+	require.NotNil(t, data.AppendLimit)
+	assert.Equal(t, ^uint32(0), *data.AppendLimit,
+		"no configured limit must be encoded as APPENDLIMIT NIL, not 0")
+}
+
+// TestListReturnStatus pins that LIST's embedded STATUS uses the same builder
+// as the Status command; dropping or mis-optioning it is otherwise invisible.
+func TestListReturnStatus(t *testing.T) {
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("Box", nil).Wait())
+	u, err := bkd.GetOrCreateUser("u")
+	require.NoError(t, err)
+	boxRaw := "Subject: one\r\n\r\n1\r\n"
+	require.NoError(t, u.CreateMessage("Box", nil, time.Time{},
+		v1literal(strings.NewReader(boxRaw), len(boxRaw)), nil))
+
+	data, err := c.List("", "Box", &v2.ListOptions{
+		ReturnStatus: &v2.StatusOptions{NumMessages: true},
+	}).Collect()
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+	require.NotNil(t, data[0].Status, "LIST RETURN (STATUS) must populate ListData.Status")
+	require.NotNil(t, data[0].Status.NumMessages)
+	assert.Equal(t, uint32(1), *data[0].Status.NumMessages)
 }
 
 func TestStatusMissingMailbox(t *testing.T) {

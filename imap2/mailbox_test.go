@@ -15,8 +15,9 @@ func TestCreateSpecialUse(t *testing.T) {
 		SpecialUse: []v2.MailboxAttr{v2.MailboxAttrSent},
 	}).Wait())
 
-	// Verified through the backend, not LIST: List is not implemented until
-	// Task 7, so an assertion via c.List would not compile at this boundary.
+	// Verified through the backend rather than LIST: the assertion is about
+	// what CREATE stored, and going through the command layer would mix that
+	// with LIST's attribute translation.
 	u, err := bkd.GetOrCreateUser("u")
 	require.NoError(t, err)
 	infos, err := u.ListMailboxes(false)
@@ -103,7 +104,7 @@ func TestDeleteMailbox(t *testing.T) {
 	require.NoError(t, c.Delete("Box").Wait())
 
 	// Verified through the backend for the same reason as TestCreateSpecialUse:
-	// LIST is not implemented until Task 7.
+	// the assertion is about what DELETE removed, not about LIST output.
 	u, err := bkd.GetOrCreateUser("u")
 	require.NoError(t, err)
 	infos, err := u.ListMailboxes(false)

@@ -2,11 +2,14 @@ package imap2
 
 import (
 	"testing"
+	"time"
 
 	v1 "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/backend"
+	"github.com/emersion/go-imap/backend/backendutil"
 	v2 "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/emersion/go-message"
 	mess "github.com/foxcpp/go-imap-mess"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +29,82 @@ func TestToV1CriteriaLeavesAbsentFieldsNil(t *testing.T) {
 	assert.Nil(t, got.Not)
 	assert.Nil(t, got.Or)
 	assert.Equal(t, []string{string(v2.FlagSeen)}, got.WithFlags)
+}
+
+func TestToV1CriteriaIntersectsRepeatedUIDKeys(t *testing.T) {
+	// Two UID keys are ANDed (RFC 3501 §6.4.4), so the translated criteria must
+	// match only UIDs in both sets. This checks the De Morgan construct against
+	// backendutil.Match itself rather than trusting its shape: the v1 search
+	// vocabulary has a single Uid set, so intersection can only be expressed
+	// through nested Not/Or.
+	got := toV1Criteria(&v2.SearchCriteria{
+		UID: []v2.UIDSet{{{Start: 1, Stop: 5}}, {{Start: 3, Stop: 7}}},
+	})
+	require.NotNil(t, got)
+
+	assert.Equal(t, []uint32{3, 4, 5}, matchUIDs(t, got, 7), "1:5 AND 3:7 must be 3:4:5")
+
+	// The construct must compose past two sets: the property is "present in
+	// every one of them", not "in the first two".
+	got = toV1Criteria(&v2.SearchCriteria{
+		UID: []v2.UIDSet{
+			{{Start: 1, Stop: 6}},
+			{{Start: 2, Stop: 7}},
+			{{Start: 4, Stop: 5}},
+		},
+	})
+	assert.Equal(t, []uint32{4, 5}, matchUIDs(t, got, 7), "1:6 AND 2:7 AND 4:5 must be 4:5")
+}
+
+func TestToV1CriteriaIntersectsRepeatedSeqNumKeys(t *testing.T) {
+	// Repeated sequence-number keys are ANDed the same way as UID keys.
+	got := toV1Criteria(&v2.SearchCriteria{
+		SeqNum: []v2.SeqSet{{{Start: 1, Stop: 5}}, {{Start: 3, Stop: 7}}},
+	})
+	require.NotNil(t, got)
+
+	assert.Equal(t, []uint32{3, 4, 5}, matchUIDs(t, got, 7), "1:5 AND 3:7 must be 3:4:5")
+}
+
+func TestToV1CriteriaOr(t *testing.T) {
+	got := toV1Criteria(&v2.SearchCriteria{
+		Or: [][2]v2.SearchCriteria{{
+			{SeqNum: []v2.SeqSet{{{Start: 1, Stop: 2}}}},
+			{SeqNum: []v2.SeqSet{{{Start: 5, Stop: 6}}}},
+		}},
+	})
+	require.NotNil(t, got)
+
+	assert.Equal(t, []uint32{1, 2, 5, 6}, matchUIDs(t, got, 7), "1:2 OR 5:6")
+}
+
+func TestToV1CriteriaRepeatedUIDKeysCarryDynamicRanges(t *testing.T) {
+	// A '*' range must survive the De Morgan construct: 1:* AND 5:* is 5:*.
+	got := toV1Criteria(&v2.SearchCriteria{
+		UID: []v2.UIDSet{{{Start: 1, Stop: 0}}, {{Start: 5, Stop: 0}}},
+	})
+	require.NotNil(t, got)
+
+	assert.Equal(t, []uint32{5, 6, 7, 8, 9, 10}, matchUIDs(t, got, 10), "1:* AND 5:* must be 5:*")
+}
+
+// matchUIDs runs criteria against backendutil.Match for UIDs 1..max and
+// returns the ones that matched.
+func matchUIDs(t *testing.T, criteria *v1.SearchCriteria, max uint32) []uint32 {
+	t.Helper()
+
+	ent, err := message.New(message.Header{}, nil)
+	require.NoError(t, err)
+
+	var matched []uint32
+	for uid := uint32(1); uid <= max; uid++ {
+		ok, err := backendutil.Match(ent, uid, uid, time.Time{}, nil, criteria)
+		require.NoError(t, err)
+		if ok {
+			matched = append(matched, uid)
+		}
+	}
+	return matched
 }
 
 // searchMailbox is a backend.Mailbox double that answers only SearchMessages.
@@ -118,6 +197,18 @@ func TestSearchSetsCountMinMaxOnlyWhenRequested(t *testing.T) {
 
 	data, err = newSearchSession(&searchMailbox{res: []uint32{1, 3, 7}}).
 		Search(imapserver.NumKindSeq, criteria, &v2.SearchOptions{ReturnCount: true, ReturnMin: true, ReturnMax: true})
+	require.NoError(t, err)
+	assert.Equal(t, uint32(3), data.Count)
+	assert.Equal(t, uint32(1), data.Min)
+	assert.Equal(t, uint32(7), data.Max)
+}
+
+func TestSearchMinMaxDoNotAssumeAscendingOrder(t *testing.T) {
+	// buildSearchStmt has no ORDER BY, so SearchMessages may return any order.
+	// Min/Max must be computed by scanning the result, not by taking its ends.
+	data, err := newSearchSession(&searchMailbox{res: []uint32{7, 1, 3}}).
+		Search(imapserver.NumKindSeq, &v2.SearchCriteria{},
+			&v2.SearchOptions{ReturnCount: true, ReturnMin: true, ReturnMax: true})
 	require.NoError(t, err)
 	assert.Equal(t, uint32(3), data.Count)
 	assert.Equal(t, uint32(1), data.Min)

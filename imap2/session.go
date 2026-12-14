@@ -557,6 +557,12 @@ func (s *session) Search(kind imapserver.NumKind, criteria *v2.SearchCriteria, o
 	if options == nil {
 		options = &v2.SearchOptions{}
 	}
+	// RETURN (SAVE) (SEARCHRES) is accepted by imapserver without a capability
+	// gate, but nothing here can store the result, so answering OK would
+	// acknowledge a save that never happened and break the client's FETCH $.
+	if options.ReturnSave {
+		return nil, newClientBug("SEARCHRES is not supported")
+	}
 
 	mbox, err := s.checkSelected()
 	if err != nil {
@@ -575,18 +581,33 @@ func (s *session) Search(kind imapserver.NumKind, criteria *v2.SearchCriteria, o
 
 	// imapserver's writeSearch type-switches on the concrete set type and
 	// fails the command on a dynamic one, so All must always be a non-dynamic
-	// SeqSet or UIDSet of the matching kind.
+	// SeqSet or UIDSet of the matching kind. Count/Min/Max are tracked in the
+	// same pass because buildSearchStmt has no ORDER BY: res is not promised to
+	// be ascending, so indexing its ends would be wrong.
 	data := &v2.SearchData{}
+	var minID, maxID uint32
 	if uid {
 		set := v2.UIDSet{}
-		for _, id := range res {
+		for i, id := range res {
 			set.AddNum(v2.UID(id))
+			if i == 0 || id < minID {
+				minID = id
+			}
+			if i == 0 || id > maxID {
+				maxID = id
+			}
 		}
 		data.All = set
 	} else {
 		set := v2.SeqSet{}
-		for _, id := range res {
+		for i, id := range res {
 			set.AddNum(id)
+			if i == 0 || id < minID {
+				minID = id
+			}
+			if i == 0 || id > maxID {
+				maxID = id
+			}
 		}
 		data.All = set
 	}
@@ -596,10 +617,10 @@ func (s *session) Search(kind imapserver.NumKind, criteria *v2.SearchCriteria, o
 	}
 	if len(res) > 0 {
 		if options.ReturnMin {
-			data.Min = res[0]
+			data.Min = minID
 		}
 		if options.ReturnMax {
-			data.Max = res[len(res)-1]
+			data.Max = maxID
 		}
 	}
 	return data, nil
@@ -635,7 +656,13 @@ func hasSearchRes(criteria *v2.SearchCriteria) bool {
 // slices are returned for the flag lists because flagSearch filters them in
 // place with `s[:0]`.
 //
-// ModSeq is dropped: CONDSTORE is not advertised.
+// Repeated SeqNum/UID keys are ANDed (RFC 3501 §6.4.4) even though v1 carries a
+// single set per criteria; see intersectAsNot.
+//
+// ModSeq is dropped. That is reachable, not theoretical: imapserver accepts
+// ENABLE CONDSTORE unconditionally (handleEnable has no availability check), so
+// a client can enable it and send SEARCH MODSEQ ..., which is then silently
+// ignored and the result comes back unfiltered.
 func toV1Criteria(criteria *v2.SearchCriteria) *v1.SearchCriteria {
 	out := &v1.SearchCriteria{
 		Since:      criteria.Since,
@@ -644,31 +671,46 @@ func toV1Criteria(criteria *v2.SearchCriteria) *v1.SearchCriteria {
 		SentBefore: criteria.SentBefore,
 	}
 
+	// A repeated key is a second constraint, not an extension of the first, so
+	// the extra sets become negated-OR conjuncts rather than being unioned into
+	// the first. They are collected here and merged with the client's own NOT
+	// keys below.
+	var extraNot []*v1.SearchCriteria
 	if len(criteria.SeqNum) > 0 {
-		set := &v1.SeqSet{}
-		for _, s := range criteria.SeqNum {
-			for _, r := range s {
-				set.AddRange(r.Start, r.Stop)
-			}
+		sets := make([]*v1.SeqSet, len(criteria.SeqNum))
+		for i, s := range criteria.SeqNum {
+			sets[i] = seqSetToV1(s)
 		}
-		out.SeqNum = set
+		if len(sets) == 1 {
+			out.SeqNum = sets[0]
+		} else {
+			extraNot = append(extraNot, intersectAsNot(sets, func(s *v1.SeqSet) *v1.SearchCriteria {
+				return &v1.SearchCriteria{SeqNum: s}
+			}))
+		}
 	}
 	if len(criteria.UID) > 0 {
-		set := &v1.SeqSet{}
-		for _, s := range criteria.UID {
-			for _, r := range s {
-				set.AddRange(uint32(r.Start), uint32(r.Stop))
-			}
+		sets := make([]*v1.SeqSet, len(criteria.UID))
+		for i, s := range criteria.UID {
+			sets[i] = uidSetToV1(s)
 		}
-		out.Uid = set
+		if len(sets) == 1 {
+			out.Uid = sets[0]
+		} else {
+			extraNot = append(extraNot, intersectAsNot(sets, func(s *v1.SeqSet) *v1.SearchCriteria {
+				return &v1.SearchCriteria{Uid: s}
+			}))
+		}
 	}
 
 	if len(criteria.Header) > 0 {
 		hdr := make(textproto.MIMEHeader, len(criteria.Header))
 		for _, field := range criteria.Header {
-			// Add canonicalizes the key, which is what go-message's
-			// Header.Has/FieldsByKey do when matching. A raw map assignment
-			// with a non-canonical key (HEADER subject ...) would never match.
+			// Add canonicalises and merges duplicate spellings, which keeps the
+			// criteria map tidy. It is not required for matching:
+			// backendutil.Match canonicalises the key it looks up and iterates
+			// the message's own header map, so a raw assignment with a
+			// non-canonical key would match just as well.
 			hdr.Add(field.Key, field.Value)
 		}
 		out.Header = hdr
@@ -690,11 +732,13 @@ func toV1Criteria(criteria *v2.SearchCriteria) *v1.SearchCriteria {
 	out.Larger = sizeToUint32(criteria.Larger)
 	out.Smaller = sizeToUint32(criteria.Smaller)
 
-	if len(criteria.Not) > 0 {
-		out.Not = make([]*v1.SearchCriteria, len(criteria.Not))
-		for i := range criteria.Not {
-			out.Not[i] = toV1Criteria(&criteria.Not[i])
-		}
+	not := make([]*v1.SearchCriteria, 0, len(criteria.Not)+len(extraNot))
+	not = append(not, extraNot...)
+	for i := range criteria.Not {
+		not = append(not, toV1Criteria(&criteria.Not[i]))
+	}
+	if len(not) > 0 {
+		out.Not = not
 	}
 	if len(criteria.Or) > 0 {
 		out.Or = make([][2]*v1.SearchCriteria, len(criteria.Or))
@@ -704,6 +748,45 @@ func toV1Criteria(criteria *v2.SearchCriteria) *v1.SearchCriteria {
 	}
 
 	return out
+}
+
+// intersectAsNot returns the complement of the intersection of sets:
+// (not A) or (not B) or ... -- De Morgan's form of A and B and ... . Appending
+// the result to a criteria's Not list therefore adds "in every set" as an
+// ANDed condition, which is how v1's single-set SeqNum/Uid fields express v2's
+// repeated-key intersection.
+//
+// field projects one set onto the v1 field that carries it. Dynamics need no
+// special handling: v1's SeqSet.Contains understands "*" and "n:*", and
+// go-imap-sql's ResolveCriteria recurses into Not/Or.
+func intersectAsNot(sets []*v1.SeqSet, field func(*v1.SeqSet) *v1.SearchCriteria) *v1.SearchCriteria {
+	neg := &v1.SearchCriteria{Not: []*v1.SearchCriteria{field(sets[0])}}
+	for _, set := range sets[1:] {
+		neg = &v1.SearchCriteria{Or: [][2]*v1.SearchCriteria{{
+			neg,
+			{Not: []*v1.SearchCriteria{field(set)}},
+		}}}
+	}
+	return neg
+}
+
+// seqSetToV1 converts one v2 sequence set to the v1 form. The zero value of a
+// v1 SeqRange stop is "*", which is also how v2 encodes it.
+func seqSetToV1(s v2.SeqSet) *v1.SeqSet {
+	set := &v1.SeqSet{}
+	for _, r := range s {
+		set.AddRange(r.Start, r.Stop)
+	}
+	return set
+}
+
+// uidSetToV1 converts one v2 UID set to the v1 form.
+func uidSetToV1(s v2.UIDSet) *v1.SeqSet {
+	set := &v1.SeqSet{}
+	for _, r := range s {
+		set.AddRange(uint32(r.Start), uint32(r.Stop))
+	}
+	return set
 }
 
 // sizeToUint32 narrows a v2 message-size bound to the v1 uint32 field. A bound

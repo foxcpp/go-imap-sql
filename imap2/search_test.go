@@ -73,6 +73,60 @@ func TestSearchCountOnly(t *testing.T) {
 	assert.Equal(t, uint32(1), data.Count)
 }
 
+func TestSearchRepeatedUIDKeyIntersects(t *testing.T) {
+	// RFC 3501 §6.4.4: multiple search keys are ANDed. Two UID keys must
+	// therefore intersect, not union. imapclient.SearchCriteria.And builds
+	// exactly this shape by appending to criteria.UID, so a client using the
+	// bundled library can reach it.
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	for i := 0; i < 7; i++ {
+		seedMsg(t, bkd, "INBOX", "Subject: m\r\n\r\nbody\r\n", nil)
+	}
+	_, err := c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	data, err := c.UIDSearch(&v2.SearchCriteria{
+		UID: []v2.UIDSet{{{Start: 1, Stop: 5}}, {{Start: 3, Stop: 7}}},
+	}, &v2.SearchOptions{ReturnAll: true}).Wait()
+	require.NoError(t, err)
+	assert.Equal(t, []v2.UID{3, 4, 5}, data.AllUIDs(),
+		"repeated UID keys must intersect (3:7 AND 1:5), not union")
+}
+
+func TestSearchNotCriteria(t *testing.T) {
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	for i := 0; i < 5; i++ {
+		seedMsg(t, bkd, "INBOX", "Subject: m\r\n\r\nbody\r\n", nil)
+	}
+	_, err := c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	data, err := c.Search(&v2.SearchCriteria{
+		Not: []v2.SearchCriteria{{SeqNum: []v2.SeqSet{{{Start: 1, Stop: 4}}}}},
+	}, &v2.SearchOptions{ReturnAll: true}).Wait()
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{5}, data.AllSeqNums(), "NOT 1:4 must exclude 1-4")
+}
+
+func TestSearchReturnSaveIsClientBug(t *testing.T) {
+	// SEARCHRES is not implemented and not advertised. Search rejects the input
+	// side ("$"); the output side must be rejected the same way, or the server
+	// acknowledges a save it never performed and the client's later FETCH $
+	// fails. imapclient.Search never serialises SearchOptions.ReturnSave
+	// (returnSearchOptions omits SAVE), so the command has to be written raw.
+	bkd := newTestBackend(t)
+	c, _ := startRawServer(t, bkd)
+	c.loginCmd("a1")
+	c.selectInbox("a2")
+
+	_, tagged := c.cmd("a3", "SEARCH RETURN (SAVE) ALL")
+	assert.Contains(t, tagged, "BAD", "RETURN (SAVE) must be rejected: %s", tagged)
+	assert.Contains(t, tagged, "CLIENTBUG", "RETURN (SAVE) must not report a server bug: %s", tagged)
+	assert.NotContains(t, tagged, "SERVERBUG")
+}
+
 func TestSearchEmptyMailboxIsOK(t *testing.T) {
 	// Review Focus: ResolveSeq returns mess.ErrNoMessages on an empty mailbox.
 	// SEARCH must treat that as an empty result, not a NO. The flag fast path

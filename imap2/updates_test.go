@@ -56,8 +56,9 @@ func TestGatedFetchDoesNotExpunge(t *testing.T) {
 	// Distinguishing retained-vs-dropped for an expunge queued by *this* session
 	// has no client-reachable construction (nothing queues an expunge during
 	// FETCH), so the truncation mechanism itself is pinned at the unit level by
-	// TestQueueTruncatesAtGatedExpunge in conn_test.go. Retention across a gated
-	// poll from *another* session's expunge IS reachable — that case is
+	// TestQueueTruncatesAtGatedExpunge in conn_test.go. A cross-session expunge
+	// withheld during a gated poll IS reachable — both that it is not applied
+	// and that it is delivered on the next ungated poll are pinned by
 	// TestGatedFetchDoesNotSyncAwayCrossSessionExpunge below.
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
@@ -85,16 +86,22 @@ func TestGatedFetchDoesNotSyncAwayCrossSessionExpunge(t *testing.T) {
 	// A gated FETCH must forward allowExpunge=false to Mailbox.Poll, not just
 	// gate its own drain. If it calls Mailbox.Poll(true) the mess handle applies
 	// the expunge to its uidMap while the client has received no EXPUNGE, so
-	// every sequence number past it shifts by one: a STORE 2 then hits the wrong
-	// message. This is the only client-reachable construction that pins the
-	// forwarding — the drain gating itself is covered in conn_test.go.
+	// every sequence number past it shifts by one: STORE 2 then resolves to
+	// nothing and is swallowed as an empty store (with three messages it would
+	// hit the wrong message). This is the only client-reachable construction
+	// that pins the forwarding — the drain gating itself is covered in
+	// conn_test.go. The withheld expunge must also still be DELIVERED on the
+	// next ungated poll, so a drop (or an always-gated Poll) cannot pass.
 	bkd := newTestBackend(t)
 	seedMsg(t, bkd, "INBOX", "Subject: a\r\n\r\na\r\n", nil) // uid 1
 	seedMsg(t, bkd, "INBOX", "Subject: b\r\n\r\nb\r\n", nil) // uid 2
 
 	dial := startServerOn(t, bkd)
 
-	a := dial(nil)
+	expunged := make(chan uint32, 4)
+	a := dial(&imapclient.UnilateralDataHandler{
+		Expunge: func(seqNum uint32) { expunged <- seqNum },
+	})
 	require.NoError(t, a.Login("u", "p").Wait())
 	require.Equal(t, uint32(2), mustSelect(t, a, "INBOX").NumMessages)
 
@@ -127,4 +134,16 @@ func TestGatedFetchDoesNotSyncAwayCrossSessionExpunge(t *testing.T) {
 	assert.Equal(t, v2.UID(2), msgs[0].UID)
 	assert.Contains(t, msgs[0].Flags, v2.FlagFlagged,
 		"a gated FETCH must not resync the handle and shift sequence numbers")
+
+	// The expunge withheld during the gated FETCH must be retained, not
+	// dropped: an ungated poll on A must now deliver it with its SELECT-time
+	// sequence number.
+	require.NoError(t, a.Noop().Wait())
+	select {
+	case seq := <-expunged:
+		assert.Equal(t, uint32(1), seq,
+			"the withheld expunge must arrive with its SELECT-time sequence number")
+	case <-time.After(5 * time.Second):
+		t.Fatal("withheld cross-session expunge was dropped, not retained")
+	}
 }

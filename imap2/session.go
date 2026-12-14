@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net/textproto"
 	"strings"
 	"sync"
 	"time"
@@ -538,8 +539,186 @@ func (s *session) Expunge(w *imapserver.ExpungeWriter, uids *v2.UIDSet) error {
 	return errUnimpl("Expunge")
 }
 
+// Search implements SEARCH and UID SEARCH. go-imap-sql returns ids in the
+// numbering the call asked for (it converts msgIds to sequence numbers itself
+// when uid is false), so the reply is built from res directly.
 func (s *session) Search(kind imapserver.NumKind, criteria *v2.SearchCriteria, options *v2.SearchOptions) (*v2.SearchData, error) {
-	return nil, errUnimpl("Search")
+	if criteria == nil {
+		criteria = &v2.SearchCriteria{}
+	}
+	// "$" (SEARCHRES) is a zero-length UIDSet distinguished only by pointer
+	// identity. toV1Criteria cannot represent it, so it would degrade to an
+	// empty set and answer "no matches" where the client asked for the last
+	// SEARCH result. SEARCHRES is not advertised, so this only fires on a
+	// client that sends it unprompted, as in Fetch.
+	if hasSearchRes(criteria) {
+		return nil, newClientBug("SEARCHRES is not supported")
+	}
+	if options == nil {
+		options = &v2.SearchOptions{}
+	}
+
+	mbox, err := s.checkSelected()
+	if err != nil {
+		return nil, err
+	}
+
+	uid := kind == imapserver.NumKindUID
+	res, err := mbox.SearchMessages(uid, toV1Criteria(criteria))
+	if errors.Is(err, mess.ErrNoMessages) {
+		// An empty mailbox (or a set that resolves to nothing) is a successful
+		// search with no matches, not a NO.
+		res = nil
+	} else if err != nil {
+		return nil, translateErr(err)
+	}
+
+	// imapserver's writeSearch type-switches on the concrete set type and
+	// fails the command on a dynamic one, so All must always be a non-dynamic
+	// SeqSet or UIDSet of the matching kind.
+	data := &v2.SearchData{}
+	if uid {
+		set := v2.UIDSet{}
+		for _, id := range res {
+			set.AddNum(v2.UID(id))
+		}
+		data.All = set
+	} else {
+		set := v2.SeqSet{}
+		for _, id := range res {
+			set.AddNum(id)
+		}
+		data.All = set
+	}
+
+	if options.ReturnCount {
+		data.Count = uint32(len(res))
+	}
+	if len(res) > 0 {
+		if options.ReturnMin {
+			data.Min = res[0]
+		}
+		if options.ReturnMax {
+			data.Max = res[len(res)-1]
+		}
+	}
+	return data, nil
+}
+
+// hasSearchRes reports whether any UID criterion in the tree is the SEARCHRES
+// marker. The check recurses because UID is legal inside NOT and OR.
+func hasSearchRes(criteria *v2.SearchCriteria) bool {
+	for _, s := range criteria.UID {
+		if v2.IsSearchRes(s) {
+			return true
+		}
+	}
+	for i := range criteria.Not {
+		if hasSearchRes(&criteria.Not[i]) {
+			return true
+		}
+	}
+	for _, pair := range criteria.Or {
+		if hasSearchRes(&pair[0]) || hasSearchRes(&pair[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// toV1Criteria converts v2 search criteria to the v1 form.
+//
+// Every field is left at its nil/zero value when the corresponding v2 list is
+// empty. That is load-bearing, not cosmetic: go-imap-sql's searchNeedsBody
+// treats a non-nil criteria.Header as "this search needs the body" and opens
+// and parses every message in the mailbox to evaluate the criteria. Fresh
+// slices are returned for the flag lists because flagSearch filters them in
+// place with `s[:0]`.
+//
+// ModSeq is dropped: CONDSTORE is not advertised.
+func toV1Criteria(criteria *v2.SearchCriteria) *v1.SearchCriteria {
+	out := &v1.SearchCriteria{
+		Since:      criteria.Since,
+		Before:     criteria.Before,
+		SentSince:  criteria.SentSince,
+		SentBefore: criteria.SentBefore,
+	}
+
+	if len(criteria.SeqNum) > 0 {
+		set := &v1.SeqSet{}
+		for _, s := range criteria.SeqNum {
+			for _, r := range s {
+				set.AddRange(r.Start, r.Stop)
+			}
+		}
+		out.SeqNum = set
+	}
+	if len(criteria.UID) > 0 {
+		set := &v1.SeqSet{}
+		for _, s := range criteria.UID {
+			for _, r := range s {
+				set.AddRange(uint32(r.Start), uint32(r.Stop))
+			}
+		}
+		out.Uid = set
+	}
+
+	if len(criteria.Header) > 0 {
+		hdr := make(textproto.MIMEHeader, len(criteria.Header))
+		for _, field := range criteria.Header {
+			// Add canonicalizes the key, which is what go-message's
+			// Header.Has/FieldsByKey do when matching. A raw map assignment
+			// with a non-canonical key (HEADER subject ...) would never match.
+			hdr.Add(field.Key, field.Value)
+		}
+		out.Header = hdr
+	}
+	if len(criteria.Body) > 0 {
+		out.Body = append([]string(nil), criteria.Body...)
+	}
+	if len(criteria.Text) > 0 {
+		out.Text = append([]string(nil), criteria.Text...)
+	}
+
+	if len(criteria.Flag) > 0 {
+		out.WithFlags = toV1Flags(criteria.Flag)
+	}
+	if len(criteria.NotFlag) > 0 {
+		out.WithoutFlags = toV1Flags(criteria.NotFlag)
+	}
+
+	out.Larger = sizeToUint32(criteria.Larger)
+	out.Smaller = sizeToUint32(criteria.Smaller)
+
+	if len(criteria.Not) > 0 {
+		out.Not = make([]*v1.SearchCriteria, len(criteria.Not))
+		for i := range criteria.Not {
+			out.Not[i] = toV1Criteria(&criteria.Not[i])
+		}
+	}
+	if len(criteria.Or) > 0 {
+		out.Or = make([][2]*v1.SearchCriteria, len(criteria.Or))
+		for i, pair := range criteria.Or {
+			out.Or[i] = [2]*v1.SearchCriteria{toV1Criteria(&pair[0]), toV1Criteria(&pair[1])}
+		}
+	}
+
+	return out
+}
+
+// sizeToUint32 narrows a v2 message-size bound to the v1 uint32 field. A bound
+// at or above MaxUint32 saturates, which keeps its meaning (no message is that
+// large, every message is smaller) instead of wrapping to a small number. A
+// negative bound is not representable and leaves the v1 field unset.
+func sizeToUint32(n int64) uint32 {
+	switch {
+	case n < 0:
+		return 0
+	case n > math.MaxUint32:
+		return math.MaxUint32
+	default:
+		return uint32(n)
+	}
 }
 
 func (s *session) Fetch(w *imapserver.FetchWriter, numSet v2.NumSet, options *v2.FetchOptions) error {

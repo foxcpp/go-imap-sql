@@ -1,9 +1,12 @@
 package imap2_test
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	v2 "github.com/emersion/go-imap/v2"
+	"github.com/foxcpp/go-imap-sql/imap2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,12 +59,18 @@ func TestFetchBodyDoesNotSetSeenWithoutPeek(t *testing.T) {
 	_, err := c.Select("INBOX", nil).Wait()
 	require.NoError(t, err)
 
-	_, err = c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
+	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
 		BodySection: []*v2.FetchItemBodySection{{Specifier: v2.PartSpecifierHeader}},
 	}).Collect()
 	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Len(t, msgs[0].BodySection, 1)
+	// Assert the header actually came back: a lookupBody miss would still set
+	// \Seen, so the flag assertion alone cannot tell a working fetch from a
+	// silently empty one.
+	assert.Contains(t, string(msgs[0].BodySection[0].Bytes), "Subject: hi")
 
-	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true}).Collect()
+	msgs, err = c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true}).Collect()
 	require.NoError(t, err)
 	assert.Contains(t, msgs[0].Flags, v2.FlagSeen)
 }
@@ -96,17 +105,27 @@ func TestFetchBodyStructureExtendedMatchesRequest(t *testing.T) {
 	_, err := c.Select("INBOX", nil).Wait()
 	require.NoError(t, err)
 
-	// BODY (non-extended) must not panic.
-	_, err = c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
+	// BODY (non-extended) must not panic and must parse as non-extended.
+	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
 		BodyStructure: &v2.FetchItemBodyStructure{Extended: false},
 	}).Collect()
 	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.NotNil(t, msgs[0].BodyStructure)
+	sp, ok := msgs[0].BodyStructure.(*v2.BodyStructureSinglePart)
+	require.True(t, ok, "got %T, want a single-part structure", msgs[0].BodyStructure)
+	assert.Nil(t, sp.Extended, "BODY must come back non-extended")
 
-	// BODYSTRUCTURE (extended) must not panic.
-	_, err = c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
+	// BODYSTRUCTURE (extended) must not panic and must parse as extended.
+	msgs, err = c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
 		BodyStructure: &v2.FetchItemBodyStructure{Extended: true},
 	}).Collect()
 	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.NotNil(t, msgs[0].BodyStructure)
+	sp, ok = msgs[0].BodyStructure.(*v2.BodyStructureSinglePart)
+	require.True(t, ok, "got %T, want a single-part structure", msgs[0].BodyStructure)
+	require.NotNil(t, sp.Extended, "BODYSTRUCTURE must come back extended")
 }
 
 func TestFetchPartialReportsActualLength(t *testing.T) {
@@ -145,9 +164,15 @@ func TestFetchEmptyMailboxIsOK(t *testing.T) {
 }
 
 func TestFetchUIDSuffixedStarIsOK(t *testing.T) {
-	// Review Focus: out-of-range and '*' shapes. UID FETCH 1:* on a mailbox
-	// the client believes holds more messages must not error, and must not
-	// expand an unbounded range.
+	// Review Focus: out-of-range and '*' shapes.
+	//
+	// What this test actually pins is the CLIENT's view, not a server
+	// guarantee. mess.MailboxHandle.ResolveSeq swaps a reversed UID range
+	// (Start > Stop) into 1:Start, so `UID FETCH 900:*` makes go-imap-sql
+	// return message 1 and the raw wire carries `* 1 FETCH (UID 1)`. imapclient
+	// then drops it, because UIDSet{{900,0}}.Contains(1) is false. The
+	// observable contract for a caller is still "no error, empty result", which
+	// is what is asserted here; do not restate it as a server-side filter.
 	bkd, c := startServerWithHandler(t, nil)
 	require.NoError(t, c.Login("u", "p").Wait())
 	seedMsg(t, bkd, "INBOX", "Subject: a\r\n\r\na\r\n", nil)
@@ -160,6 +185,131 @@ func TestFetchUIDSuffixedStarIsOK(t *testing.T) {
 	assert.Equal(t, v2.UID(1), msgs[0].UID)
 
 	msgs, err = c.Fetch(v2.UIDSet{{Start: 900, Stop: 0}}, &v2.FetchOptions{UID: true}).Collect()
-	require.NoError(t, err, "a UID range entirely past the end must be an empty OK")
-	assert.Empty(t, msgs)
+	require.NoError(t, err, "a UID range past the end must still be a tagged OK")
+	assert.Empty(t, msgs, "the client filters the swapped range back out")
+}
+
+func TestFetchEnvelopeInternalDateAndSize(t *testing.T) {
+	// ENVELOPE, INTERNALDATE and RFC822.SIZE are three separate item-selection
+	// branches plus three separate writer calls. Nothing else in the suite
+	// exercises them, so deleting any one would go unnoticed.
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	raw := "Date: Mon, 1 Jan 2024 00:00:00 +0000\r\n" +
+		"Subject: subj\r\nFrom: Alice <alice@example.org>\r\n\r\nbody\r\n"
+	seedMsg(t, bkd, "INBOX", raw, nil)
+	_, err := c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
+		Envelope: true, InternalDate: true, RFC822Size: true, UID: true,
+	}).Collect()
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	require.NotNil(t, msgs[0].Envelope, "ENVELOPE was requested and must be returned")
+	assert.Equal(t, "subj", msgs[0].Envelope.Subject)
+	require.Len(t, msgs[0].Envelope.From, 1)
+	assert.Equal(t, "alice", msgs[0].Envelope.From[0].Mailbox)
+	assert.Equal(t, "example.org", msgs[0].Envelope.From[0].Host)
+	assert.False(t, msgs[0].InternalDate.IsZero(), "INTERNALDATE was requested and must be returned")
+	assert.Equal(t, int64(len(raw)), msgs[0].RFC822Size)
+}
+
+func TestFetchPartNumberedAndHeaderFields(t *testing.T) {
+	// Positive HEADER.FIELDS (as opposed to the NOT variant) and a
+	// part-numbered section both travel through a different branch of the v1
+	// item synthesis than the plain HEADER case.
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	raw := "Subject: one\r\nFrom: a@b\r\n" +
+		"Content-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: text/plain\r\n\r\nfirst\r\n" +
+		"--b\r\nContent-Type: text/plain\r\n\r\nsecond\r\n--b--\r\n"
+	seedMsg(t, bkd, "INBOX", raw, nil)
+	_, err := c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
+		BodySection: []*v2.FetchItemBodySection{
+			{Specifier: v2.PartSpecifierHeader, HeaderFields: []string{"Subject"}, Peek: true},
+			{Part: []int{2}, Peek: true},
+		},
+	}).Collect()
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Len(t, msgs[0].BodySection, 2)
+	assert.Contains(t, string(msgs[0].BodySection[0].Bytes), "Subject: one")
+	assert.NotContains(t, string(msgs[0].BodySection[0].Bytes), "From:")
+	assert.Equal(t, "second", strings.TrimSpace(string(msgs[0].BodySection[1].Bytes)))
+}
+
+func TestFetchWithoutSelectionIsClientBug(t *testing.T) {
+	// checkSelected must reject FETCH when nothing is selected, with BAD
+	// CLIENTBUG rather than a crash or a SERVERBUG.
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+
+	_, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true}).Collect()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "BAD")
+}
+
+func TestFetchReleasesWriterOnBodyWriteError(t *testing.T) {
+	// CreateMessage takes the connection's encoder mutex and only Close
+	// releases it. A write error in the middle of a body literal must therefore
+	// still close the response writer: otherwise the tagged reply's
+	// writeStatusResp blocks on the mutex forever and the connection goroutine,
+	// the imapserver.Conn and the session leak. A write error mid-literal is
+	// reachable in normal operation (peer RST, write timeout).
+	bkd := newTestBackend(t)
+	// The payload must exceed imapserver's 4 KiB bufio buffer, so the injected
+	// write failure lands inside io.Copy and not in the final mw.Close.
+	seedMsg(t, bkd, "INBOX", "Subject: big\r\n\r\n"+strings.Repeat("x", 64*1024)+"\r\n", nil)
+
+	c := startRawServer(t, bkd)
+	c.loginCmd("a1")
+	c.selectInbox("a2")
+
+	c.srv.failFutureWrites()
+	c.write("a3 FETCH 1 (BODY[])")
+
+	// The only way imapserver reaches its connection teardown is if the fetch
+	// response writer released encMutex.
+	require.Eventually(t, c.srv.isClosed, 5*time.Second, 10*time.Millisecond,
+		"server never tore the connection down: the FETCH response writer was left open")
+}
+
+func TestFetchSearchResIsClientBug(t *testing.T) {
+	// "$" is a zero-length UIDSet distinguished only by pointer identity.
+	// toV1SeqSet would degrade it to an empty set, i.e. a silent no-op instead
+	// of "last SEARCH result", so Fetch rejects it explicitly.
+	bkd := newTestBackend(t)
+	seedMsg(t, bkd, "INBOX", "Subject: hi\r\n\r\nbody\r\n", nil)
+
+	c := startRawServer(t, bkd)
+	c.loginCmd("a1")
+	c.selectInbox("a2")
+
+	_, tagged := c.cmd("a3", "UID FETCH $ (UID)")
+	assert.Contains(t, tagged, "BAD", "SEARCHRES must be rejected: %s", tagged)
+	assert.Contains(t, tagged, "CLIENTBUG", "SEARCHRES must not report a server bug: %s", tagged)
+}
+
+func TestFetchStaleSelectionIsClientBug(t *testing.T) {
+	// imapserver rejects FETCH outside Selected state itself, so the nil guard
+	// in checkSelected is unreachable over the wire. It still matters: Fetch
+	// takes the handle from the session, and the Idle goroutine can outlive its
+	// command and race Unselect/Close. The guard is pinned here through the
+	// session directly, since only the session can be observed in that state.
+	bkd := newTestBackend(t)
+	sess, _, err := imap2.New(bkd).NewSession(nil)
+	require.NoError(t, err)
+
+	// Fetch's guard fires before the writer is touched, so a nil writer stands
+	// in for a connection whose selection was cleared under the command.
+	var fetchErr *v2.Error
+	err = sess.Fetch(nil, v2.SeqSetNum(1), &v2.FetchOptions{Flags: true})
+	require.ErrorAs(t, err, &fetchErr)
+	assert.Equal(t, v2.ResponseCodeClientBug, fetchErr.Code)
 }

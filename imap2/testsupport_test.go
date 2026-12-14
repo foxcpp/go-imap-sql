@@ -1,10 +1,14 @@
 package imap2_test
 
 import (
+	"bufio"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,10 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// startServerWithHandler starts a v2 server backed by a fresh SQLite go-imap-sql
-// backend and returns both, so tests can deliver messages through the backend
-// while a client is connected.
-func startServerWithHandler(t *testing.T, h *imapclient.UnilateralDataHandler) (*imapsql.Backend, *imapclient.Client) {
+// newTestBackend returns a fresh SQLite-backed go-imap-sql backend, closed when
+// the test ends.
+func newTestBackend(t *testing.T) *imapsql.Backend {
 	t.Helper()
 
 	dsn := filepath.Join(t.TempDir(), "db.sqlite") + "?_fk=ON"
@@ -27,6 +30,16 @@ func startServerWithHandler(t *testing.T, h *imapclient.UnilateralDataHandler) (
 		&imapsql.FSStore{Root: t.TempDir()}, imapsql.Opts{})
 	require.NoError(t, err)
 	t.Cleanup(func() { bkd.Close() })
+	return bkd
+}
+
+// startServerWithHandler starts a v2 server backed by a fresh SQLite go-imap-sql
+// backend and returns both, so tests can deliver messages through the backend
+// while a client is connected.
+func startServerWithHandler(t *testing.T, h *imapclient.UnilateralDataHandler) (*imapsql.Backend, *imapclient.Client) {
+	t.Helper()
+
+	bkd := newTestBackend(t)
 
 	srv := imapserver.New(&imapserver.Options{
 		NewSession:   imap2.New(bkd).NewSession,
@@ -46,6 +59,170 @@ func startServerWithHandler(t *testing.T, h *imapclient.UnilateralDataHandler) (
 	t.Cleanup(func() { _ = c.Close() })
 
 	return bkd, c
+}
+
+// discardLogger silences imapserver's per-connection logging. A logger that
+// called t.Logf would panic if a leaked goroutine logged after its test ended.
+type discardLogger struct{}
+
+func (discardLogger) Printf(string, ...any) {}
+
+// startFailingServer starts an imap2 server on a listener that hands out
+// connections whose writes can be failed on demand. The failure has to be
+// injected on the server side of the socket, so a plain address is not enough.
+func startFailingServer(t *testing.T, bkd *imapsql.Backend) (addr string, ln *failingListener) {
+	t.Helper()
+
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ln = &failingListener{Listener: raw}
+
+	srv := imapserver.New(&imapserver.Options{
+		NewSession:   imap2.New(bkd).NewSession,
+		Caps:         imap2.Caps(),
+		InsecureAuth: true,
+		Logger:       discardLogger{},
+	})
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	return raw.Addr().String(), ln
+}
+
+// rawClient speaks IMAP directly, for tests that need the exact wire bytes or a
+// transport failure the v2 client cannot produce. It is already past the
+// greeting when returned.
+type rawClient struct {
+	t    *testing.T
+	conn net.Conn
+	r    *bufio.Reader
+	srv  *failingConn
+}
+
+// startRawServer starts an imap2 server and dials it with a rawClient, exposing
+// the server side of the socket as c.srv.
+func startRawServer(t *testing.T, bkd *imapsql.Backend) *rawClient {
+	t.Helper()
+
+	addr, ln := startFailingServer(t, bkd)
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	c := &rawClient{t: t, conn: conn, r: bufio.NewReader(conn)}
+	c.readUntil("*") // greeting
+	require.Eventually(t, func() bool { return ln.lastConn() != nil }, 5*time.Second, 5*time.Millisecond,
+		"listener never accepted the connection")
+	c.srv = ln.lastConn()
+	return c
+}
+
+// write sends one command line.
+func (c *rawClient) write(line string) {
+	c.t.Helper()
+	require.NoError(c.t, c.conn.SetWriteDeadline(time.Now().Add(5*time.Second)))
+	_, err := io.WriteString(c.conn, line+"\r\n")
+	require.NoError(c.t, err)
+}
+
+// readUntil reads response lines up to and including the one beginning with
+// prefix, and returns them all.
+func (c *rawClient) readUntil(prefix string) []string {
+	c.t.Helper()
+	require.NoError(c.t, c.conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	var lines []string
+	for {
+		line, err := c.r.ReadString('\n')
+		require.NoError(c.t, err)
+		lines = append(lines, line)
+		if strings.HasPrefix(line, prefix) {
+			return lines
+		}
+	}
+}
+
+// cmd sends "tag line" and splits the response into untagged data lines and the
+// tagged completion line.
+func (c *rawClient) cmd(tag, line string) (untagged []string, tagged string) {
+	c.t.Helper()
+	c.write(tag + " " + line)
+	for _, l := range c.readUntil(tag + " ") {
+		if strings.HasPrefix(l, tag+" ") {
+			tagged = l
+		} else {
+			untagged = append(untagged, l)
+		}
+	}
+	return untagged, tagged
+}
+
+// loginCmd logs in and fails the test unless the server answers OK.
+func (c *rawClient) loginCmd(tag string) {
+	c.t.Helper()
+	_, tagged := c.cmd(tag, "LOGIN u p")
+	require.Contains(c.t, tagged, "OK", "LOGIN failed: %s", tagged)
+}
+
+// selectInbox selects INBOX and fails the test unless the server answers OK.
+func (c *rawClient) selectInbox(tag string) {
+	c.t.Helper()
+	_, tagged := c.cmd(tag, "SELECT INBOX")
+	require.Contains(c.t, tagged, "OK", "SELECT failed: %s", tagged)
+}
+
+// failingListener remembers the last accepted connection so a test can fail its
+// writes and observe its teardown.
+type failingListener struct {
+	net.Listener
+
+	mu   sync.Mutex
+	conn *failingConn
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	fc := &failingConn{Conn: c}
+	l.mu.Lock()
+	l.conn = fc
+	l.mu.Unlock()
+	return fc, nil
+}
+
+// lastConn returns the most recently accepted server-side connection. Tests
+// dial at most one client, so that is the connection the client owns.
+func (l *failingListener) lastConn() *failingConn {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.conn
+}
+
+// failingConn is a server-side net.Conn whose writes can be failed on demand.
+type failingConn struct {
+	net.Conn
+
+	failWrites atomic.Bool
+	closed     atomic.Bool
+}
+
+// failFutureWrites makes every subsequent write on c return an error.
+func (c *failingConn) failFutureWrites() { c.failWrites.Store(true) }
+
+// isClosed reports whether imapserver tore the connection down.
+func (c *failingConn) isClosed() bool { return c.closed.Load() }
+
+func (c *failingConn) Write(p []byte) (int, error) {
+	if c.failWrites.Load() {
+		return 0, errors.New("test: injected write failure")
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *failingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
 }
 
 func startServer(t *testing.T) *imapclient.Client {

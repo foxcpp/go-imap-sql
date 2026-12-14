@@ -653,6 +653,10 @@ func writeFetchMessage(w *imapserver.FetchWriter, msg *v1.Message, options *v2.F
 
 	mw := w.CreateMessage(msg.SeqNum)
 
+	// CreateMessage takes conn.encMutex and only Close releases it, so every
+	// exit path from here on must close mw: leaving it open deadlocks the next
+	// response on the same connection.
+
 	if options.UID {
 		mw.WriteUID(v2.UID(msg.Uid))
 	}
@@ -680,13 +684,12 @@ func writeFetchMessage(w *imapserver.FetchWriter, msg *v1.Message, options *v2.F
 		// The declared literal size must match the bytes written: v2's
 		// literalWriter errors both on overflow and on a short close.
 		bw := mw.WriteBodySection(section, int64(lit.Len()))
-		if _, err := io.Copy(bw, lit); err != nil {
-			// The literal is already broken (wrong byte count); the copy error
-			// is the one worth reporting.
-			_ = bw.Close()
-			return err
+		_, err := io.Copy(bw, lit)
+		if cerr := bw.Close(); err == nil {
+			err = cerr
 		}
-		if err := bw.Close(); err != nil {
+		if err != nil {
+			_ = mw.Close()
 			return err
 		}
 	}

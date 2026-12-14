@@ -3,6 +3,7 @@ package imap2_test
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"path/filepath"
@@ -61,32 +62,55 @@ func startServerWithHandler(t *testing.T, h *imapclient.UnilateralDataHandler) (
 	return bkd, c
 }
 
-// discardLogger silences imapserver's per-connection logging. A logger that
-// called t.Logf would panic if a leaked goroutine logged after its test ended.
-type discardLogger struct{}
+// recordingLogger silences imapserver's per-connection logging while remembering
+// what it saw, so a test can prove the connection was NOT torn down by a panic.
+// A logger that called t.Logf would panic if a leaked goroutine logged after its
+// test ended.
+type recordingLogger struct {
+	mu    sync.Mutex
+	lines []string
+}
 
-func (discardLogger) Printf(string, ...any) {}
+func (l *recordingLogger) Printf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+// sawPanic reports whether imapserver recovered a panic on any connection.
+func (l *recordingLogger) sawPanic() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range l.lines {
+		if strings.Contains(line, "panic handling command") {
+			return true
+		}
+	}
+	return false
+}
 
 // startFailingServer starts an imap2 server on a listener that hands out
-// connections whose writes can be failed on demand. The failure has to be
-// injected on the server side of the socket, so a plain address is not enough.
-func startFailingServer(t *testing.T, bkd *imapsql.Backend) (addr string, ln *failingListener) {
+// connections whose writes can be failed on demand, and returns the recorded
+// log. The failure has to be injected on the server side of the socket, so a
+// plain address is not enough.
+func startFailingServer(t *testing.T, bkd *imapsql.Backend) (addr string, ln *failingListener, log *recordingLogger) {
 	t.Helper()
 
 	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	ln = &failingListener{Listener: raw}
+	log = &recordingLogger{}
 
 	srv := imapserver.New(&imapserver.Options{
 		NewSession:   imap2.New(bkd).NewSession,
 		Caps:         imap2.Caps(),
 		InsecureAuth: true,
-		Logger:       discardLogger{},
+		Logger:       log,
 	})
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 
-	return raw.Addr().String(), ln
+	return raw.Addr().String(), ln, log
 }
 
 // rawClient speaks IMAP directly, for tests that need the exact wire bytes or a
@@ -100,11 +124,12 @@ type rawClient struct {
 }
 
 // startRawServer starts an imap2 server and dials it with a rawClient, exposing
-// the server side of the socket as c.srv.
-func startRawServer(t *testing.T, bkd *imapsql.Backend) *rawClient {
+// the server side of the socket as c.srv and the server log as the second
+// result.
+func startRawServer(t *testing.T, bkd *imapsql.Backend) (*rawClient, *recordingLogger) {
 	t.Helper()
 
-	addr, ln := startFailingServer(t, bkd)
+	addr, ln, log := startFailingServer(t, bkd)
 	conn, err := net.Dial("tcp", addr)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -114,7 +139,7 @@ func startRawServer(t *testing.T, bkd *imapsql.Backend) *rawClient {
 	require.Eventually(t, func() bool { return ln.lastConn() != nil }, 5*time.Second, 5*time.Millisecond,
 		"listener never accepted the connection")
 	c.srv = ln.lastConn()
-	return c
+	return c, log
 }
 
 // write sends one command line.

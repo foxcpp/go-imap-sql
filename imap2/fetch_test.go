@@ -245,8 +245,11 @@ func TestFetchPartNumberedAndHeaderFields(t *testing.T) {
 }
 
 func TestFetchWithoutSelectionIsClientBug(t *testing.T) {
-	// checkSelected must reject FETCH when nothing is selected, with BAD
-	// CLIENTBUG rather than a crash or a SERVERBUG.
+	// This pins the wire-level BAD, which comes from imapserver's own
+	// checkState(ConnStateSelected) — NOT from the adapter's checkSelected.
+	// Deleting the adapter's nil guard leaves this test green; the guard is
+	// pinned by TestFetchStaleSelectionIsClientBug below, which drives the
+	// session directly because no wire command can reach that state.
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
 
@@ -264,20 +267,26 @@ func TestFetchReleasesWriterOnBodyWriteError(t *testing.T) {
 	// reachable in normal operation (peer RST, write timeout).
 	bkd := newTestBackend(t)
 	// The payload must exceed imapserver's 4 KiB bufio buffer, so the injected
-	// write failure lands inside io.Copy and not in the final mw.Close.
+	// write failure lands inside io.Copy and not in the final mw.Close. Below
+	// that size no flush happens during the copy and the test passes whether or
+	// not mw is closed.
 	seedMsg(t, bkd, "INBOX", "Subject: big\r\n\r\n"+strings.Repeat("x", 64*1024)+"\r\n", nil)
 
-	c := startRawServer(t, bkd)
+	c, log := startRawServer(t, bkd)
 	c.loginCmd("a1")
 	c.selectInbox("a2")
 
 	c.srv.failFutureWrites()
 	c.write("a3 FETCH 1 (BODY[])")
 
-	// The only way imapserver reaches its connection teardown is if the fetch
-	// response writer released encMutex.
+	// Teardown is how the leak shows: the connection goroutine never reaches a
+	// second command.
 	require.Eventually(t, c.srv.isClosed, 5*time.Second, 10*time.Millisecond,
 		"server never tore the connection down: the FETCH response writer was left open")
+	// ...but teardown alone does NOT prove the writer was closed: imapserver's
+	// serve() also closes the connection when it recovers a panic. Require that
+	// no panic was recovered, so this test fails for a panic as well as for a leak.
+	assert.False(t, log.sawPanic(), "connection ended in a recovered panic, not a clean close")
 }
 
 func TestFetchSearchResIsClientBug(t *testing.T) {
@@ -287,7 +296,7 @@ func TestFetchSearchResIsClientBug(t *testing.T) {
 	bkd := newTestBackend(t)
 	seedMsg(t, bkd, "INBOX", "Subject: hi\r\n\r\nbody\r\n", nil)
 
-	c := startRawServer(t, bkd)
+	c, _ := startRawServer(t, bkd)
 	c.loginCmd("a1")
 	c.selectInbox("a2")
 
@@ -297,17 +306,16 @@ func TestFetchSearchResIsClientBug(t *testing.T) {
 }
 
 func TestFetchStaleSelectionIsClientBug(t *testing.T) {
-	// imapserver rejects FETCH outside Selected state itself, so the nil guard
-	// in checkSelected is unreachable over the wire. It still matters: Fetch
+	// imapserver rejects FETCH outside Selected state itself, so checkSelected's
+	// nil guard is unreachable over the wire — TestFetchWithoutSelectionIsClientBug
+	// therefore passes with the guard deleted. The guard still matters: Fetch
 	// takes the handle from the session, and the Idle goroutine can outlive its
-	// command and race Unselect/Close. The guard is pinned here through the
-	// session directly, since only the session can be observed in that state.
+	// command and race Unselect/Close. Pin it by calling the session directly,
+	// with a nil writer — the guard fires before the writer is touched.
 	bkd := newTestBackend(t)
 	sess, _, err := imap2.New(bkd).NewSession(nil)
 	require.NoError(t, err)
 
-	// Fetch's guard fires before the writer is touched, so a nil writer stands
-	// in for a connection whose selection was cleared under the command.
 	var fetchErr *v2.Error
 	err = sess.Fetch(nil, v2.SeqSetNum(1), &v2.FetchOptions{Flags: true})
 	require.ErrorAs(t, err, &fetchErr)

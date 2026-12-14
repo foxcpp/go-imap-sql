@@ -1,9 +1,11 @@
 package imap2_test
 
 import (
+	"sync/atomic"
 	"testing"
 
 	v2 "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,7 +50,12 @@ func TestExpungeRemovesDeleted(t *testing.T) {
 		Op: v2.StoreFlagsAdd, Silent: true, Flags: []v2.Flag{v2.FlagDeleted},
 	}, nil).Close())
 
-	require.NoError(t, c.Expunge().Close())
+	// Collect, not Close: the returned seq numbers are what makes a duplicate
+	// EXPUNGE visible. Writing to the ExpungeWriter in addition to the update
+	// queued by go-imap-sql would show up here as two entries for one message.
+	expunged, err := c.Expunge().Collect()
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{1}, expunged, "one expunged message must produce exactly one EXPUNGE")
 
 	data, err := c.Status("INBOX", &v2.StatusOptions{NumMessages: true}).Wait()
 	require.NoError(t, err)
@@ -56,6 +63,10 @@ func TestExpungeRemovesDeleted(t *testing.T) {
 }
 
 func TestCloseExpungesAndEmitsNoPostCloseExpunge(t *testing.T) {
+	// Note: this does NOT pin Unselect's queue.discard() — deleting that call
+	// leaves this test green, because imapserver skips its poll once the
+	// connection has left Selected state. TestUnselectDiscardsQueue in
+	// session_internal_test.go is the fence for the discard itself.
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
 	appendMsg(t, c, "INBOX", "Subject: a\r\n\r\na\r\n")
@@ -208,10 +219,44 @@ func TestCopyMissingMailboxIsTryCreate(t *testing.T) {
 	assert.Contains(t, err.Error(), "TRYCREATE", "a missing COPY destination must answer NO [TRYCREATE]")
 }
 
-// TestStoreSearchResRejected pins that "$" is refused rather than degraded to
-// "1:*". SEARCHRES is not advertised, but imapserver parses the marker
-// regardless, and an empty set would otherwise reach go-imap-sql as the whole
-// mailbox: STORE $ +FLAGS.SILENT \Deleted would flag every message.
+func TestMoveMissingMailboxIsTryCreate(t *testing.T) {
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	appendMsg(t, c, "INBOX", "Subject: a\r\n\r\na\r\n")
+	_, err := c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	_, err = c.Move(v2.SeqSetNum(1), "Nope").Wait()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "TRYCREATE", "a missing MOVE destination must answer NO [TRYCREATE]")
+}
+
+func TestMoveEmitsExactlyOneExpunge(t *testing.T) {
+	// Move must not call MoveWriter.WriteExpunge: go-imap-mess already queues the
+	// expunge and imapserver polls after the handler returns, so writing it here
+	// delivers two EXPUNGE responses for one move and shifts every later sequence
+	// number the client holds.
+	var expunges atomic.Int32
+	_, c := startServerWithHandler(t, &imapclient.UnilateralDataHandler{
+		Expunge: func(uint32) { expunges.Add(1) },
+	})
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("Archive", nil).Wait())
+	appendMsg(t, c, "INBOX", "Subject: a\r\n\r\na\r\n")
+	_, err := c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	_, err = c.Move(v2.SeqSetNum(1), "Archive").Wait()
+	require.NoError(t, err)
+	require.NoError(t, c.Noop().Wait())
+
+	assert.Equal(t, int32(1), expunges.Load(), "one move must produce exactly one EXPUNGE response")
+}
+
+// TestStoreSearchResRejected pins that "$" is refused rather than answered with
+// a silent no-op. SEARCHRES is not advertised, but imapserver parses the marker
+// regardless; v2.SearchRes() is a zero-length UIDSet, so without the guard the
+// store resolves to nothing and answers OK without changing a single flag.
 func TestStoreSearchResRejected(t *testing.T) {
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
@@ -223,5 +268,29 @@ func TestStoreSearchResRejected(t *testing.T) {
 		Op: v2.StoreFlagsAdd, Silent: true, Flags: []v2.Flag{v2.FlagDeleted},
 	}, nil).Close()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "SEARCHRES", "STORE $ must be refused, not applied to the whole mailbox")
+	assert.Contains(t, err.Error(), "SEARCHRES", "STORE $ must be refused, not silently ignored")
+}
+
+func TestMutatorsOnEmptyMailboxAreOK(t *testing.T) {
+	// Review Focus: an empty selected mailbox makes mess.MailboxHandle.ResolveSeq
+	// return ErrNoMessages, and go-imap-sql hands that straight out of
+	// UpdateMessagesFlags, MoveMessages and DelMessages. Answering NO [SERVERBUG]
+	// for "there was nothing to act on" is wrong: it is a successful command with
+	// an empty result, exactly like FETCH and SEARCH on the same mailbox.
+	c := startServer(t)
+	require.NoError(t, c.Login("u", "p").Wait())
+	require.NoError(t, c.Create("Archive", nil).Wait())
+	_, err := c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	_, err = c.Store(v2.SeqSetNum(1), &v2.StoreFlags{
+		Op: v2.StoreFlagsAdd, Silent: true, Flags: []v2.Flag{v2.FlagSeen},
+	}, nil).Collect()
+	require.NoError(t, err, "STORE on an empty mailbox must be a tagged OK")
+
+	_, err = c.Copy(v2.SeqSetNum(1), "Archive").Wait()
+	require.NoError(t, err, "COPY on an empty mailbox must be a tagged OK")
+
+	_, err = c.Move(v2.SeqSetNum(1), "Archive").Wait()
+	require.NoError(t, err, "MOVE on an empty mailbox must be a tagged OK")
 }

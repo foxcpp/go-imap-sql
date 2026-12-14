@@ -1002,8 +1002,11 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet v2.NumSet, flags *v2.S
 	if err != nil {
 		return nil, err
 	}
-	// "$" (SEARCHRES) would otherwise degrade to an empty set and silently
-	// store nothing; see Fetch.
+	// "$" (SEARCHRES) is a zero-length UIDSet, so it matches toV1SeqSet's
+	// UIDSet arm rather than degrading to "1:*". Without this guard the store
+	// would resolve to nothing, change no flags and still answer OK: a silent
+	// no-op for an unadvertised feature, not a mailbox-wide store. Refusing it
+	// explicitly matches Fetch and Search.
 	if v2.IsSearchRes(numSet) {
 		return nil, newClientBug("SEARCHRES is not supported")
 	}
@@ -1020,6 +1023,12 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet v2.NumSet, flags *v2.S
 
 	seqset, uid := toV1SeqSet(numSet)
 	err = mbox.UpdateMessagesFlags(uid, seqset, op, flags.Silent, toV1Flags(flags.Flags))
+	if errors.Is(err, mess.ErrNoMessages) {
+		// UpdateMessagesFlags returns ResolveSeq's error unchanged, so an empty
+		// selected mailbox surfaces here. Nothing matched is an empty result of
+		// a successful command, exactly as in Fetch and Search.
+		return &v2.StoreData{}, nil
+	}
 	return &v2.StoreData{}, translateErr(err)
 }
 
@@ -1041,6 +1050,12 @@ func (s *session) Copy(numSet v2.NumSet, dest string) (*v2.CopyData, error) {
 
 	seqset, uid := toV1SeqSet(numSet)
 	if err := mbox.CopyMessages(uid, seqset, dest); err != nil {
+		// CopyMessages returns nil for an empty UID set but ErrNoMessages for
+		// an empty sequence set, so both modes must be swallowed here or the
+		// two disagree.
+		if errors.Is(err, mess.ErrNoMessages) {
+			return nil, nil
+		}
 		return nil, translateErrCreate(err)
 	}
 	return nil, nil
@@ -1072,7 +1087,16 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet v2.NumSet, dest string) 
 			Text: "MOVE is not supported",
 		}
 	}
-	return translateErrCreate(mv.MoveMessages(uid, seqset, dest))
+	if err := mv.MoveMessages(uid, seqset, dest); err != nil {
+		// MoveMessages returns ResolveSeq's error unchanged, so an empty
+		// selected mailbox would otherwise answer NO [SERVERBUG] for a move
+		// that had nothing to move.
+		if errors.Is(err, mess.ErrNoMessages) {
+			return nil
+		}
+		return translateErrCreate(err)
+	}
+	return nil
 }
 
 func (s *session) Namespace() (*v2.NamespaceData, error) {

@@ -301,3 +301,17 @@ type nopLiteral struct {
 }
 
 func (l nopLiteral) Size() int64 { return l.n }
+
+// TestToV2FlagsDropsEmpty pins the empty-atom filter directly. go-imap-sql's
+// update path splits an empty flag aggregate into []string{""}, and v2's flag
+// writer rejects an empty atom. The nil-vs-empty distinction matters because
+// writeFetchMessage gates on msg.Flags != nil.
+func TestToV2FlagsDropsEmpty(t *testing.T) {
+	assert.Empty(t, toV2Flags([]string{""}), "an empty aggregate must not become one empty flag")
+
+	nilRes := toV2Flags(nil)
+	assert.Empty(t, nilRes)
+	assert.NotNil(t, nilRes, "nil flags must still be an allocated slice so the fetch writer emits an empty FLAGS list")
+
+	assert.Equal(t, []v2.Flag{v2.FlagSeen}, toV2Flags([]string{string(v2.FlagSeen), ""}))
+}

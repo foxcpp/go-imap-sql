@@ -365,3 +365,43 @@ func TestListStatusErrorPropagates(t *testing.T) {
 	})
 	require.Error(t, err, "a per-mailbox STATUS failure must abort LIST, not be swallowed")
 }
+
+// The four fences below pin checkSelected() in the mutators. imapserver rejects
+// every one of these commands outside Selected state, so the guard is
+// unreachable over the wire and a wire test cannot pin it — a mutant deleting
+// the call survives. Driving the session directly is the seam that makes it
+// observable. A nil writer is safe because checkSelected() runs first.
+
+func TestStoreStaleSelectionIsClientBug(t *testing.T) {
+	s := newInternalSession(t)
+	_, err := s.Store(nil, v2.SeqSetNum(1), &v2.StoreFlags{
+		Op: v2.StoreFlagsAdd, Flags: []v2.Flag{v2.FlagSeen},
+	}, nil)
+	var imapErr *v2.Error
+	require.ErrorAs(t, err, &imapErr)
+	assert.Equal(t, v2.ResponseCodeClientBug, imapErr.Code)
+}
+
+func TestCopyStaleSelectionIsClientBug(t *testing.T) {
+	s := newInternalSession(t)
+	_, err := s.Copy(v2.SeqSetNum(1), "Other")
+	var imapErr *v2.Error
+	require.ErrorAs(t, err, &imapErr)
+	assert.Equal(t, v2.ResponseCodeClientBug, imapErr.Code)
+}
+
+// Expunge takes uids == nil: otherwise the UID-EXPUNGE rejection fires before
+// the selection guard.
+func TestExpungeStaleSelectionIsClientBug(t *testing.T) {
+	s := newInternalSession(t)
+	var imapErr *v2.Error
+	require.ErrorAs(t, s.Expunge(nil, nil), &imapErr)
+	assert.Equal(t, v2.ResponseCodeClientBug, imapErr.Code)
+}
+
+func TestMoveStaleSelectionIsClientBug(t *testing.T) {
+	s := newInternalSession(t)
+	var imapErr *v2.Error
+	require.ErrorAs(t, s.Move(nil, v2.SeqSetNum(1), "Other"), &imapErr)
+	assert.Equal(t, v2.ResponseCodeClientBug, imapErr.Code)
+}

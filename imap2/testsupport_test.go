@@ -14,6 +14,7 @@ import (
 	"time"
 
 	v1 "github.com/emersion/go-imap"
+	v2 "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/foxcpp/go-imap-sql"
@@ -254,6 +255,25 @@ func startServer(t *testing.T) *imapclient.Client {
 	t.Helper()
 	_, c := startServerWithHandler(t, nil)
 	return c
+}
+
+// mustSelect selects mailbox and fails the test on error. A helper (not
+// require.NoError(t, c.Select(...).Wait())) because SelectCommand.Wait returns
+// (data, error): passing it to require.NoError is a multi-value expression in a
+// single-value context and does not compile.
+func mustSelect(t *testing.T, c *imapclient.Client, mailbox string) *v2.SelectData {
+	t.Helper()
+	data, err := c.Select(mailbox, nil).Wait()
+	require.NoError(t, err)
+	return data
+}
+
+// mustMove moves numSet to dest and fails the test on error, for the same
+// reason as mustSelect: MoveCommand.Wait returns (data, error).
+func mustMove(t *testing.T, c *imapclient.Client, numSet v2.NumSet, dest string) {
+	t.Helper()
+	_, err := c.Move(numSet, dest).Wait()
+	require.NoError(t, err)
 }
 
 // appendMsg appends one raw RFC 5322 message to mailbox and waits for the

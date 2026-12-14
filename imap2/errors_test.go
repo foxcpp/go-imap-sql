@@ -9,8 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// selectOpts selects mailbox with explicit options. local to this file because
-// the shared mustSelect helper takes no options.
+// selectOpts selects mailbox with explicit options. Needed because
+// SelectCommand.Wait returns (data, error) and cannot be passed to
+// require.NoError, and because a read-only selection needs non-nil options.
 func selectOpts(t *testing.T, c *imapclient.Client, mailbox string, options *v2.SelectOptions) *v2.SelectData {
 	t.Helper()
 	data, err := c.Select(mailbox, options).Wait()
@@ -99,10 +100,36 @@ func TestExamineDoesNotExpunge(t *testing.T) {
 	selectOpts(t, c, "INBOX", &v2.SelectOptions{ReadOnly: true})
 
 	sel := selectOpts(t, c, "INBOX", nil)
-	// The RECENT count is NOT observable through imapclient: the client drops
-	// the `* n RECENT` line entirely (client.go:998 `case "RECENT": // ignore`),
-	// so SelectData.NumRecent is always 0. The \Recent pin lives at the Select
-	// boundary in the internal test TestSelectPinsNumRecent
-	// (session_internal_test.go) instead.
 	assert.Equal(t, uint32(2), sel.NumMessages, "EXAMINE must not expunge the \\Deleted message")
 }
+
+func TestExamineDoesNotSetSeen(t *testing.T) {
+	// EXAMINE must pass readOnly=true into the backend, not merely remember it
+	// locally. A mutant that opens the mailbox read-write for an EXAMINE request
+	// would leave every other test in this file green, so pin the one observable
+	// consequence: a non-peek body fetch must not set \Seen.
+	bkd, c := startServerWithHandler(t, nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	seedMsg(t, bkd, "INBOX", "Subject: a\r\n\r\na\r\n", nil)
+
+	selectOpts(t, c, "INBOX", &v2.SelectOptions{ReadOnly: true})
+	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{
+		BodySection: []*v2.FetchItemBodySection{{}},
+	}).Collect()
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	selectOpts(t, c, "INBOX", nil)
+	msgs, err = c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true}).Collect()
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	assert.NotContains(t, msgs[0].Flags, v2.FlagSeen,
+		"a body fetch on an EXAMINE selection must not set \\Seen")
+}
+
+// TestExamineDoesNotExpunge and TestExamineThenExpungeRejected deliberately do
+// NOT assert on RECENT: imapclient drops the `* n RECENT` line entirely
+// (client.go:998 `case "RECENT": // ignore`), so SelectData.NumRecent is always
+// 0 over the wire. The \Recent pin that a write-capable EXAMINE would break is
+// TestExamineDoesNotSetSeen above (readOnly reaching the backend at all) plus
+// the internal TestSelectPinsNumRecent in session_internal_test.go.

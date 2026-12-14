@@ -553,6 +553,9 @@ func (s *session) Unselect() error {
 // Nothing is written to w. The EXPUNGE responses come from go-imap-sql through
 // s.queue and are delivered by imapserver's poll after this returns.
 func (s *session) Expunge(w *imapserver.ExpungeWriter, uids *v2.UIDSet) error {
+	if err := s.checkWritable(); err != nil {
+		return err
+	}
 	if uids != nil {
 		return &v2.Error{
 			Type: v2.StatusResponseTypeNo,
@@ -998,6 +1001,9 @@ func writeFetchMessage(w *imapserver.FetchWriter, msg *v1.Message, options *v2.F
 // modifier would acknowledge a conditional store that was applied
 // unconditionally.
 func (s *session) Store(w *imapserver.FetchWriter, numSet v2.NumSet, flags *v2.StoreFlags, options *v2.StoreOptions) (*v2.StoreData, error) {
+	if err := s.checkWritable(); err != nil {
+		return nil, err
+	}
 	mbox, err := s.checkSelected()
 	if err != nil {
 		return nil, err
@@ -1066,9 +1072,10 @@ func (s *session) Copy(numSet v2.NumSet, dest string) (*v2.CopyData, error) {
 // Neither writer method is called: go-imap-sql queues the COPYUID and EXPUNGE
 // updates through go-imap-mess, and imapserver only polls after a handler
 // returns, so writing them here would duplicate every expunge.
-//
-// There is deliberately no read-only check yet.
 func (s *session) Move(w *imapserver.MoveWriter, numSet v2.NumSet, dest string) error {
+	if err := s.checkWritable(); err != nil {
+		return err
+	}
 	if v2.IsSearchRes(numSet) {
 		return newClientBug("SEARCHRES is not supported")
 	}

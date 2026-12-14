@@ -63,6 +63,33 @@ func startServerWithHandler(t *testing.T, h *imapclient.UnilateralDataHandler) (
 	return bkd, c
 }
 
+// startServerOn starts a v2 server on an existing backend and returns a dialer
+// that opens additional clients against it. Use it instead of
+// startServerWithHandler when a test needs two sessions on the same mailbox.
+func startServerOn(t *testing.T, bkd *imapsql.Backend) func(h *imapclient.UnilateralDataHandler) *imapclient.Client {
+	t.Helper()
+
+	srv := imapserver.New(&imapserver.Options{
+		NewSession:   imap2.New(bkd).NewSession,
+		Caps:         imap2.Caps(),
+		InsecureAuth: true,
+	})
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	return func(h *imapclient.UnilateralDataHandler) *imapclient.Client {
+		c, err := imapclient.DialInsecure(l.Addr().String(), &imapclient.Options{
+			UnilateralDataHandler: h,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+}
+
 // recordingLogger silences imapserver's per-connection logging while remembering
 // what it saw, so a test can prove the connection was NOT torn down by a panic.
 // A logger that called t.Logf would panic if a leaked goroutine logged after its

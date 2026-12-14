@@ -53,10 +53,12 @@ func TestGatedFetchDoesNotExpunge(t *testing.T) {
 	// re-derives the set from the database; the message count is the observable
 	// consequence instead.
 	//
-	// Retention across a gated poll has no client-reachable construction: only
-	// EXPUNGE and MOVE queue expunge updates, and both poll ungated. The
-	// truncation mechanism itself is pinned at the unit level by
-	// TestQueueTruncatesAtGatedExpunge in conn_test.go.
+	// Distinguishing retained-vs-dropped for an expunge queued by *this* session
+	// has no client-reachable construction (nothing queues an expunge during
+	// FETCH), so the truncation mechanism itself is pinned at the unit level by
+	// TestQueueTruncatesAtGatedExpunge in conn_test.go. Retention across a gated
+	// poll from *another* session's expunge IS reachable — that case is
+	// TestGatedFetchDoesNotSyncAwayCrossSessionExpunge below.
 	c := startServer(t)
 	require.NoError(t, c.Login("u", "p").Wait())
 	appendMsg(t, c, "INBOX", "Subject: a\r\n\r\na\r\n")
@@ -65,8 +67,11 @@ func TestGatedFetchDoesNotExpunge(t *testing.T) {
 		Op: v2.StoreFlagsAdd, Silent: true, Flags: []v2.Flag{v2.FlagDeleted},
 	}, nil).Close())
 
-	_, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true}).Collect()
+	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true}).Collect()
 	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Contains(t, msgs[0].Flags, v2.FlagDeleted,
+		"precondition: the STORE must have set \\Deleted")
 
 	st, err := c.Status("INBOX", &v2.StatusOptions{NumMessages: true}).Wait()
 	require.NoError(t, err)
@@ -74,4 +79,52 @@ func TestGatedFetchDoesNotExpunge(t *testing.T) {
 	assert.Equal(t, uint32(1), *st.NumMessages, "a gated FETCH must not expunge")
 
 	require.NoError(t, c.Expunge().Close())
+}
+
+func TestGatedFetchDoesNotSyncAwayCrossSessionExpunge(t *testing.T) {
+	// A gated FETCH must forward allowExpunge=false to Mailbox.Poll, not just
+	// gate its own drain. If it calls Mailbox.Poll(true) the mess handle applies
+	// the expunge to its uidMap while the client has received no EXPUNGE, so
+	// every sequence number past it shifts by one: a STORE 2 then hits the wrong
+	// message. This is the only client-reachable construction that pins the
+	// forwarding — the drain gating itself is covered in conn_test.go.
+	bkd := newTestBackend(t)
+	seedMsg(t, bkd, "INBOX", "Subject: a\r\n\r\na\r\n", nil) // uid 1
+	seedMsg(t, bkd, "INBOX", "Subject: b\r\n\r\nb\r\n", nil) // uid 2
+
+	dial := startServerOn(t, bkd)
+
+	a := dial(nil)
+	require.NoError(t, a.Login("u", "p").Wait())
+	require.Equal(t, uint32(2), mustSelect(t, a, "INBOX").NumMessages)
+
+	// A second session expunges uid 1; session A is not told.
+	b := dial(nil)
+	require.NoError(t, b.Login("u", "p").Wait())
+	mustSelect(t, b, "INBOX")
+	require.NoError(t, b.Store(v2.SeqSetNum(1), &v2.StoreFlags{
+		Op: v2.StoreFlagsAdd, Silent: true, Flags: []v2.Flag{v2.FlagDeleted},
+	}, nil).Close())
+	require.NoError(t, b.Expunge().Close())
+
+	// Gated FETCH on A: the expunge must be retained, so A's sequence numbers
+	// still mean what they meant at SELECT.
+	_, err := a.Fetch(v2.SeqSetNum(2), &v2.FetchOptions{Flags: true}).Collect()
+	require.NoError(t, err)
+
+	_, err = a.Store(v2.SeqSetNum(2), &v2.StoreFlags{
+		Op: v2.StoreFlagsAdd, Silent: true, Flags: []v2.Flag{v2.FlagFlagged},
+	}, nil).Collect()
+	require.NoError(t, err)
+
+	// Verify from a third session that A's "2" still means uid 2.
+	c := dial(nil)
+	require.NoError(t, c.Login("u", "p").Wait())
+	mustSelect(t, c, "INBOX")
+	msgs, err := c.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true, UID: true}).Collect()
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	assert.Equal(t, v2.UID(2), msgs[0].UID)
+	assert.Contains(t, msgs[0].Flags, v2.FlagFlagged,
+		"a gated FETCH must not resync the handle and shift sequence numbers")
 }

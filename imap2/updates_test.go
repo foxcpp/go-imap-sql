@@ -89,9 +89,10 @@ func TestGatedFetchDoesNotSyncAwayCrossSessionExpunge(t *testing.T) {
 	// every sequence number past it shifts by one: STORE 2 then resolves to
 	// nothing and is swallowed as an empty store (with three messages it would
 	// hit the wrong message). This is the only client-reachable construction
-	// that pins the forwarding — the drain gating itself is covered in
-	// conn_test.go. The withheld expunge must also still be DELIVERED on the
-	// next ungated poll, so a drop (or an always-gated Poll) cannot pass.
+	// that pins the forwarding — drain-level retention has its own construction
+	// in TestFailedMoveRetainsPendingExpungeAcrossGatedFetch below and its unit
+	// pins in conn_test.go. The withheld expunge must also still be DELIVERED
+	// on the next ungated poll, so a drop (or an always-gated Poll) cannot pass.
 	bkd := newTestBackend(t)
 	seedMsg(t, bkd, "INBOX", "Subject: a\r\n\r\na\r\n", nil) // uid 1
 	seedMsg(t, bkd, "INBOX", "Subject: b\r\n\r\nb\r\n", nil) // uid 2
@@ -100,7 +101,15 @@ func TestGatedFetchDoesNotSyncAwayCrossSessionExpunge(t *testing.T) {
 
 	expunged := make(chan uint32, 4)
 	a := dial(&imapclient.UnilateralDataHandler{
-		Expunge: func(seqNum uint32) { expunged <- seqNum },
+		// Non-blocking: imapclient runs the handler synchronously on its
+		// decode goroutine, so a duplicate event must never wedge the client
+		// for the rest of the test.
+		Expunge: func(seqNum uint32) {
+			select {
+			case expunged <- seqNum:
+			default:
+			}
+		},
 	})
 	require.NoError(t, a.Login("u", "p").Wait())
 	require.Equal(t, uint32(2), mustSelect(t, a, "INBOX").NumMessages)
@@ -145,5 +154,62 @@ func TestGatedFetchDoesNotSyncAwayCrossSessionExpunge(t *testing.T) {
 			"the withheld expunge must arrive with its SELECT-time sequence number")
 	case <-time.After(5 * time.Second):
 		t.Fatal("withheld cross-session expunge was dropped, not retained")
+	}
+}
+
+func TestFailedMoveRetainsPendingExpungeAcrossGatedFetch(t *testing.T) {
+	// A failed MOVE still runs the backend's deferred handle.Sync(true), which
+	// turns a queued cross-session expunge into an ExpungeUpdate on this
+	// session's updateQueue. v2 skips its post-command poll when a handler
+	// returns an error, so the update sits queued until the next poll. A gated
+	// FETCH's drain must truncate at that expunge and retain it (not drop it),
+	// and the following NOOP must deliver it. This is the client-reachable
+	// construction that pins drain-level retention end to end; it complements
+	// the unit pins in conn_test.go.
+	bkd := newTestBackend(t)
+	seedMsg(t, bkd, "INBOX", "Subject: a\r\n\r\na\r\n", nil) // uid 1
+	seedMsg(t, bkd, "INBOX", "Subject: b\r\n\r\nb\r\n", nil) // uid 2
+
+	dial := startServerOn(t, bkd)
+
+	expunged := make(chan uint32, 4)
+	a := dial(&imapclient.UnilateralDataHandler{
+		Expunge: func(seqNum uint32) {
+			select {
+			case expunged <- seqNum:
+			default:
+			}
+		},
+	})
+	require.NoError(t, a.Login("u", "p").Wait())
+	require.Equal(t, uint32(2), mustSelect(t, a, "INBOX").NumMessages)
+
+	// Another session expunges uid 1.
+	b := dial(nil)
+	require.NoError(t, b.Login("u", "p").Wait())
+	mustSelect(t, b, "INBOX")
+	require.NoError(t, b.Store(v2.SeqSetNum(1), &v2.StoreFlags{
+		Op: v2.StoreFlagsAdd, Silent: true, Flags: []v2.Flag{v2.FlagDeleted},
+	}, nil).Close())
+	require.NoError(t, b.Expunge().Close())
+
+	// MOVE to a nonexistent mailbox fails, but the backend's deferred
+	// Sync(true) has already moved the withheld expunge into this session's
+	// updateQueue. The error path skips the post-command poll.
+	_, err := a.Move(v2.SeqSetNum(2), "NoSuchMailbox").Wait()
+	require.Error(t, err)
+
+	// Gated FETCH: the drain must retain the queued expunge, not drop it.
+	_, err = a.Fetch(v2.SeqSetNum(1), &v2.FetchOptions{Flags: true}).Collect()
+	require.NoError(t, err)
+
+	// Ungated poll on A delivers the retained expunge.
+	require.NoError(t, a.Noop().Wait())
+	select {
+	case seq := <-expunged:
+		assert.Equal(t, uint32(1), seq,
+			"the retained expunge must arrive with its SELECT-time sequence number")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a failed MOVE's pending expunge was dropped by the gated drain")
 	}
 }

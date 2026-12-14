@@ -14,10 +14,18 @@ import (
 // separator as a rune and has no MailboxPathSep constant.
 const pathDelim rune = '.'
 
+// toV2Flags converts v1 flag strings, dropping empty entries. go-imap-sql
+// splits an empty flag aggregate with strings.Split, which yields one empty
+// string rather than no flags (see flags.go flagUpdates); an empty atom is not
+// encodable and v2's flag writer rejects it. A no-flag message must therefore
+// translate to an empty/nil slice.
 func toV2Flags(flags []string) []v2.Flag {
-	out := make([]v2.Flag, len(flags))
-	for i, f := range flags {
-		out[i] = v2.Flag(f)
+	out := make([]v2.Flag, 0, len(flags))
+	for _, f := range flags {
+		if f == "" {
+			continue
+		}
+		out = append(out, v2.Flag(f))
 	}
 	return out
 }

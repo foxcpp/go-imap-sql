@@ -134,10 +134,9 @@ func (s *session) noteRenamed(oldName, newName string) {
 	}
 }
 
-// Commands not yet implemented return errUnimpl, a tagged NO, so a half-built
-// adapter fails loudly instead of silently answering OK. Every method must at
-// least be declared: imapserver refuses to serve a connection whose capability
-// set advertises MOVE/NAMESPACE unless the session implements the matching
+// Every Session method, and every optional interface Caps() advertises, must be
+// declared: imapserver refuses to serve a connection whose capability set
+// advertises MOVE/NAMESPACE unless the session implements the matching
 // optional interfaces, and every test helper passes Caps().
 
 // Close releases the selected mailbox. imapserver calls it once, when the
@@ -460,8 +459,18 @@ func (s *session) Status(mailbox string, options *v2.StatusOptions) (*v2.StatusD
 	return toV2Status(mailbox, st, options), nil
 }
 
+// Append implements APPEND.
+//
+// go-imap-sql queues the new message on every handle watching the mailbox,
+// including this session's own selection, so the EXISTS update reaches the
+// client through the normal poll. nil data is what suppresses APPENDUID, which
+// the adapter does not implement.
 func (s *session) Append(mailbox string, r v2.LiteralReader, options *v2.AppendOptions) (*v2.AppendData, error) {
-	return nil, errUnimpl("Append")
+	if options == nil {
+		options = &v2.AppendOptions{}
+	}
+	err := s.user.CreateMessage(mailbox, toV1Flags(options.Flags), options.Time, literal{r: r}, nil)
+	return nil, translateErrCreate(err)
 }
 
 // Poll synchronises the selected mailbox handle and flushes its updates.
@@ -535,8 +544,27 @@ func (s *session) Unselect() error {
 	return mbox.Close()
 }
 
+// Expunge implements EXPUNGE.
+//
+// UID EXPUNGE is refused rather than emulated: go-imap-sql has no UID-scoped
+// expunge, and a STORE \Deleted + EXPUNGE pair would remove messages another
+// session has flagged for deletion as well.
+//
+// Nothing is written to w. The EXPUNGE responses come from go-imap-sql through
+// s.queue and are delivered by imapserver's poll after this returns.
 func (s *session) Expunge(w *imapserver.ExpungeWriter, uids *v2.UIDSet) error {
-	return errUnimpl("Expunge")
+	if uids != nil {
+		return &v2.Error{
+			Type: v2.StatusResponseTypeNo,
+			Text: "UID EXPUNGE is not supported",
+		}
+	}
+
+	mbox, err := s.checkSelected()
+	if err != nil {
+		return err
+	}
+	return translateErr(mbox.Expunge())
 }
 
 // Search implements SEARCH and UID SEARCH. go-imap-sql returns ids in the
@@ -959,16 +987,92 @@ func writeFetchMessage(w *imapserver.FetchWriter, msg *v1.Message, options *v2.F
 	return mw.Close()
 }
 
+// Store implements STORE and UID STORE.
+//
+// No flag echo is written and no re-query happens: the FETCH updates go-imap-sql
+// emits for a non-silent store reach the client through s.queue, which
+// imapserver drains in its own poll before writing the tagged OK.
+//
+// options.UnchangedSince is ignored. go-imap-sql has no CONDSTORE support, and
+// MODIFIED is only written when the client enabled it; pretending to honour the
+// modifier would acknowledge a conditional store that was applied
+// unconditionally.
 func (s *session) Store(w *imapserver.FetchWriter, numSet v2.NumSet, flags *v2.StoreFlags, options *v2.StoreOptions) (*v2.StoreData, error) {
-	return nil, errUnimpl("Store")
+	mbox, err := s.checkSelected()
+	if err != nil {
+		return nil, err
+	}
+	// "$" (SEARCHRES) would otherwise degrade to an empty set and silently
+	// store nothing; see Fetch.
+	if v2.IsSearchRes(numSet) {
+		return nil, newClientBug("SEARCHRES is not supported")
+	}
+
+	var op v1.FlagsOp
+	switch flags.Op {
+	case v2.StoreFlagsSet:
+		op = v1.SetFlags
+	case v2.StoreFlagsAdd:
+		op = v1.AddFlags
+	case v2.StoreFlagsDel:
+		op = v1.RemoveFlags
+	}
+
+	seqset, uid := toV1SeqSet(numSet)
+	err = mbox.UpdateMessagesFlags(uid, seqset, op, flags.Silent, toV1Flags(flags.Flags))
+	return &v2.StoreData{}, translateErr(err)
 }
 
+// Copy implements COPY and UID COPY.
+//
+// There is deliberately no read-only check: copying out of an EXAMINE selection
+// is legal, and v1's server had the same asymmetry.
+//
+// nil data on success is what suppresses COPYUID, which the adapter does not
+// implement. imapserver only writes the response code when data is non-nil.
 func (s *session) Copy(numSet v2.NumSet, dest string) (*v2.CopyData, error) {
-	return nil, errUnimpl("Copy")
+	mbox, err := s.checkSelected()
+	if err != nil {
+		return nil, err
+	}
+	if v2.IsSearchRes(numSet) {
+		return nil, newClientBug("SEARCHRES is not supported")
+	}
+
+	seqset, uid := toV1SeqSet(numSet)
+	if err := mbox.CopyMessages(uid, seqset, dest); err != nil {
+		return nil, translateErrCreate(err)
+	}
+	return nil, nil
 }
 
+// Move implements MOVE and UID MOVE.
+//
+// Neither writer method is called: go-imap-sql queues the COPYUID and EXPUNGE
+// updates through go-imap-mess, and imapserver only polls after a handler
+// returns, so writing them here would duplicate every expunge.
+//
+// There is deliberately no read-only check yet.
 func (s *session) Move(w *imapserver.MoveWriter, numSet v2.NumSet, dest string) error {
-	return errUnimpl("Move")
+	if v2.IsSearchRes(numSet) {
+		return newClientBug("SEARCHRES is not supported")
+	}
+
+	mbox, err := s.checkSelected()
+	if err != nil {
+		return err
+	}
+	seqset, uid := toV1SeqSet(numSet)
+
+	mv, ok := mbox.(backend.MoveMailbox)
+	if !ok {
+		return &v2.Error{
+			Type: v2.StatusResponseTypeNo,
+			Code: v2.ResponseCodeServerBug,
+			Text: "MOVE is not supported",
+		}
+	}
+	return translateErrCreate(mv.MoveMessages(uid, seqset, dest))
 }
 
 func (s *session) Namespace() (*v2.NamespaceData, error) {

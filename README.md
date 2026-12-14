@@ -35,6 +35,18 @@ IMAP Extensions Supported
 - [SPECIAL-USE]
 - [SORT]
 
+imap2
+-------
+
+The `imap2` package adapts go-imap-sql to go-imap/v2's `imapserver.Session`.
+It is opt-in and not wired into `cmd/imapd`. See the package documentation on
+[pkg.go.dev][imap2] or `go doc github.com/foxcpp/go-imap-sql/imap2` for the
+embedder wiring.
+
+Re-exposed extensions: [UNSELECT], [MOVE], [IDLE], [NAMESPACE].
+
+Accepted losses: UIDPLUS, COMPRESS, SORT, THREAD, I18NLEVEL, CONDSTORE.
+
 Authentication
 ----------------
 
@@ -106,5 +118,9 @@ go install github.com/foxcpp/go-imap-sql/cmd/imapsql-ctl
 [MOVE]: https://tools.ietf.org/html/rfc6851
 [SPECIAL-USE]: https://tools.ietf.org/html/rfc6154
 [SORT]: https://tools.ietf.org/html/rfc5256
+[UNSELECT]: https://tools.ietf.org/html/rfc3691
+[IDLE]: https://tools.ietf.org/html/rfc2177
+[NAMESPACE]: https://tools.ietf.org/html/rfc2342
+[imap2]: https://pkg.go.dev/github.com/foxcpp/go-imap-sql/imap2
 [go-imap]: https://github.com/emersion/go-imap
 [maddy]: https://github.com/emersion/maddy

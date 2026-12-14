@@ -8,17 +8,6 @@ import (
 	"github.com/foxcpp/go-imap-sql"
 )
 
-// errUnimpl marks a session method whose implementation is a later task.
-// v2 maps it to a tagged NO, so a half-built adapter fails loudly in tests
-// instead of silently answering OK.
-func errUnimpl(method string) error {
-	return &imap.Error{
-		Type: imap.StatusResponseTypeNo,
-		Code: imap.ResponseCodeServerBug,
-		Text: "imap2: " + method + " is not implemented",
-	}
-}
-
 // newClientBug reports a client-side protocol error.
 func newClientBug(text string) error {
 	return &imap.Error{

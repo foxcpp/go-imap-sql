@@ -5,6 +5,7 @@ import (
 
 	"github.com/emersion/go-imap/backend"
 	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/foxcpp/go-imap-sql"
 )
 
@@ -27,15 +28,13 @@ func translateErr(err error) error {
 		return nil
 	}
 
-	var imapErr *imap.Error
-	if errors.As(err, &imapErr) {
+	if _, ok := errors.AsType[*imap.Error](err); ok {
 		return err
 	}
 
 	// go-imap-sql returns SerializationError by value, not *SerializationError,
 	// so errors.As must target the value type.
-	var serr imapsql.SerializationError
-	if errors.As(err, &serr) {
+	if _, ok := errors.AsType[imapsql.SerializationError](err); ok {
 		return &imap.Error{
 			Type: imap.StatusResponseTypeNo,
 			Code: imap.ResponseCodeUnavailable,
@@ -54,6 +53,8 @@ func translateErr(err error) error {
 		return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthenticationFailed, Text: "Authentication failed"}
 	case errors.Is(err, imapsql.ErrUnsupportedSpecialAttr):
 		return &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Special-use attribute is not supported"}
+	case errors.Is(err, imapserver.ErrAuthFailed):
+		return imapserver.ErrAuthFailed
 	}
 
 	// Never leak err.Error(): it can contain SQL and filesystem paths.

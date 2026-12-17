@@ -1,6 +1,7 @@
 package imap2
 
 import (
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -56,6 +57,8 @@ type session struct {
 	readOnly bool
 
 	queue *updateQueue
+
+	loginCb func(ctx context.Context, username, password string) error
 }
 
 // selected returns the current selection. Safe to call from the Idle
@@ -153,6 +156,10 @@ func (s *session) Close() error {
 // Login is implemented here because every later test needs an authenticated
 // connection before its own command can be exercised.
 func (s *session) Login(username, password string) error {
+	if s.loginCb != nil {
+		return s.loginCb(context.Background(), username, password)
+	}
+
 	u, err := s.bkd.Login(nil, username, password)
 	if err != nil {
 		return translateErr(err)
